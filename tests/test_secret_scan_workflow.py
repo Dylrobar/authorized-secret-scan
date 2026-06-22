@@ -64,6 +64,11 @@ def test_workflow_uploads_reports_not_fetched_response_bodies() -> None:
     assert "scan-output/content" not in text
 
 
+def test_workflow_does_not_use_runner_context_in_job_env() -> None:
+    text = workflow_text()
+    assert "${{ runner.temp }}" not in text
+
+
 def test_scanner_outputs_are_redacted_before_artifact_upload() -> None:
     text = workflow_text()
     assert "--redact=100" in text
