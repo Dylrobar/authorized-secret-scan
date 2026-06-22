@@ -1,0 +1,4 @@
+attached pasted-text.txt:709: EOF [not a valid domain or URL host]
+attached pasted-text.txt:711: ┌──(demon㉿fuckbillgates)-[/mnt/c/Users/Demon/OneDrive/Documents/5] [parse error: Invalid IPv6 URL]
+attached pasted-text.txt:712: └─$ cat targets.txt [not a valid domain or URL host]
+attached pasted-text.txt:892: amass enum -d uber.com -passive [not a valid domain or URL host]
