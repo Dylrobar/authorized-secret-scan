@@ -370,6 +370,51 @@ def test_uploaded_artifact_sanitizer_redacts_raw_url_query_values() -> None:
         assert summary["redacted_files"] >= 3
 
 
+def test_reporting_suppresses_uniform_ffuf_forbidden_fingerprints() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        work = pathlib.Path(td)
+        scripts_dir = work / "scripts"
+        scripts_dir.mkdir()
+        scripts = extract_run_scripts(scripts_dir)
+        report = find_script(scripts, "Reporting_-_create_good_findings")
+
+        raw = work / "scan-output" / "raw"
+        ffuf = raw / "ffuf"
+        ffuf.mkdir(parents=True, exist_ok=True)
+        noisy_results = [
+            {"url": f"https://app.example.test/{path}", "status": 403, "length": 13}
+            for path in [".env", ".env.local", ".git/config", "backup.sql", "config.json"]
+        ]
+        auth_page_results = [
+            {
+                "url": f"https://auth.example.test/{path}",
+                "status": 401,
+                "length": 580 + index,
+                "words": 43,
+                "lines": 32,
+            }
+            for index, path in enumerate([".env", ".env.production", "db.sql", "dump.sql", "wp-config.php.bak"])
+        ]
+        (ffuf / "app.json").write_text(json.dumps({"results": noisy_results}), encoding="utf-8")
+        (ffuf / "auth.json").write_text(json.dumps({"results": auth_page_results}), encoding="utf-8")
+        (raw / "nuclei-secrets-exposures.jsonl").write_text("", encoding="utf-8")
+
+        env = os.environ.copy()
+        env.update(
+            {
+                "OUT_DIR": "scan-output",
+                "TARGET_SOURCE": "test",
+                "GITHUB_REPOSITORY": "local/test",
+                "GITHUB_RUN_ID": "1",
+            }
+        )
+        subprocess.run(["bash", str(report)], cwd=work, env=env, check=True)
+
+        good = json.loads((work / "scan-output" / "good_findings.json").read_text(encoding="utf-8"))
+        assert good["summary"]["total_good_findings"] == 0
+        assert "No high-quality findings" in (work / "scan-output" / "good_findings.txt").read_text(encoding="utf-8")
+
+
 def test_target_normalization_and_reporting_smoke() -> None:
     with tempfile.TemporaryDirectory() as td:
         work = pathlib.Path(td)
