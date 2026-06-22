@@ -2,4 +2,5 @@ __pycache__/
 *.pyc
 scan-output/
 downloaded-scan/
+diagnostics-run-*/
 tmp/

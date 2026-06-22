@@ -77,6 +77,20 @@ def test_scanner_outputs_are_redacted_before_artifact_upload() -> None:
     assert "redact_trufflehog_jsonl" in text
 
 
+def test_tool_install_commands_match_current_upstream_install_paths() -> None:
+    text = workflow_text()
+    assert "raw.githubusercontent.com/trufflesecurity/trufflehog/main/scripts/install.sh" in text
+    assert 'install_go_tool "gitleaks" "github.com/zricethezav/gitleaks/v8"' in text
+    assert 'install_go_tool "trufflehog" "github.com/trufflesecurity/trufflehog/v3"' not in text
+    assert "github.com/gitleaks/gitleaks/v8" not in text
+
+
+def test_httpx_uses_supported_rate_limit_flag() -> None:
+    text = workflow_text()
+    assert '-rl "${HTTPX_RATE_LIMIT}"' in text
+    assert '-rate "${HTTPX_RATE_LIMIT}"' not in text
+
+
 def test_run_blocks_and_embedded_python_parse() -> None:
     with tempfile.TemporaryDirectory() as td:
         scripts = extract_run_scripts(pathlib.Path(td))
