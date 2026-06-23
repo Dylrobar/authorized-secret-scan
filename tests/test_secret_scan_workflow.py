@@ -724,6 +724,77 @@ def test_httpx_outputs_do_not_reintroduce_scope_exclusions() -> None:
         ]
 
 
+def test_nuclei_step_uses_bounded_input_and_timeout() -> None:
+    text = workflow_text()
+    nuclei_step = text[text.index("Secret scanning - Nuclei secrets and exposures templates") :]
+    nuclei_step = nuclei_step[: nuclei_step.index("Secret scanning - TruffleHog verified secrets")]
+    assert "timeout-minutes:" in nuclei_step
+    assert "NUCLEI_MAX_TARGETS" in nuclei_step
+    assert "timeout \"${NUCLEI_SCAN_TIMEOUT_SECONDS}s\" nuclei" in nuclei_step
+
+
+def test_nuclei_step_limits_live_url_input() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        work = pathlib.Path(td)
+        scripts_dir = work / "scripts"
+        scripts_dir.mkdir()
+        scripts = extract_run_scripts(scripts_dir)
+        nuclei_step = find_script(scripts, "Nuclei_secrets")
+
+        out = work / "scan-output"
+        raw = out / "raw"
+        logs = out / "logs"
+        raw.mkdir(parents=True)
+        logs.mkdir(parents=True)
+        (out / "live_urls.txt").write_text(
+            "\n".join(f"https://app{index}.example.com" for index in range(1, 6)) + "\n",
+            encoding="utf-8",
+        )
+
+        home = work / "home"
+        (home / "nuclei-templates" / "http" / "exposures").mkdir(parents=True)
+        bin_dir = work / "bin"
+        bin_dir.mkdir()
+        fake_nuclei = bin_dir / "nuclei"
+        fake_nuclei.write_text(
+            "#!/usr/bin/env bash\n"
+            "if [[ \"$*\" == *\"-update-templates\"* ]]; then exit 0; fi\n"
+            "input=''\n"
+            "output=''\n"
+            "while [[ $# -gt 0 ]]; do\n"
+            "  case \"$1\" in\n"
+            "    -l) input=\"$2\"; shift 2 ;;\n"
+            "    -o) output=\"$2\"; shift 2 ;;\n"
+            "    *) shift ;;\n"
+            "  esac\n"
+            "done\n"
+            "printf '%s\\n' \"$input\" > scan-output/raw/nuclei-command-input.txt\n"
+            ": > \"$output\"\n",
+            encoding="utf-8",
+        )
+        fake_nuclei.chmod(0o755)
+
+        env = os.environ.copy()
+        env.update(
+            {
+                "OUT_DIR": "scan-output",
+                "HOME": str(home),
+                "PATH": f"{bin_dir}:{env['PATH']}",
+                "NUCLEI_RATE_LIMIT": "25",
+                "NUCLEI_MAX_TARGETS": "3",
+                "NUCLEI_SCAN_TIMEOUT_SECONDS": "60",
+            }
+        )
+        subprocess.run(["bash", str(nuclei_step)], cwd=work, env=env, check=True)
+
+        assert (raw / "nuclei-input.txt").read_text(encoding="utf-8").splitlines() == [
+            "https://app1.example.com",
+            "https://app2.example.com",
+            "https://app3.example.com",
+        ]
+        assert (raw / "nuclei-command-input.txt").read_text(encoding="utf-8").strip() == "scan-output/raw/nuclei-input.txt"
+
+
 def test_collect_candidate_responses_honors_custom_out_dir() -> None:
     with tempfile.TemporaryDirectory() as td:
         work = pathlib.Path(td)

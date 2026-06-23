@@ -98,7 +98,7 @@ python3 -m pytest tests/test_secret_scan_workflow.py -q
 Expected test result:
 
 ```text
-20 passed
+22 passed
 ```
 
 ## 4. GitHub Actions Usage
@@ -217,6 +217,8 @@ Most important files:
 - `scan-output/raw/excluded_hosts.json` - discovered hosts removed by the denylist.
 - `scan-output/raw/excluded_httpx_inputs.json` - httpx inputs removed by the denylist.
 - `scan-output/raw/excluded_live_urls.json` - redirected/final live URLs removed by the denylist.
+- `scan-output/raw/nuclei-input.txt` - bounded URL list scanned by Nuclei.
+- `scan-output/raw/nuclei-input-meta.json` - live URL count and Nuclei cap used by the run.
 - `scan-output/raw/` - raw scanner outputs.
 - `scan-output/logs/` - tool install/version/error logs.
 
@@ -339,6 +341,8 @@ export TARGET_DOMAIN="example.com"
 export OUT_DIR="scan-output-local/$(date +%Y%m%d-%H%M%S)"
 export HTTPX_RATE_LIMIT="75"
 export NUCLEI_RATE_LIMIT="25"
+export NUCLEI_MAX_TARGETS="75"
+export NUCLEI_SCAN_TIMEOUT_SECONDS="1200"
 export FFUF_RATE_LIMIT="20"
 export FFUF_THREADS="10"
 mkdir -p "$OUT_DIR/raw/ffuf" "$OUT_DIR/logs" "$OUT_DIR/wordlists"
@@ -377,8 +381,9 @@ while IFS= read -r base_url; do
     2>> "$OUT_DIR/logs/ffuf.err" || true
 done < "$OUT_DIR/live_urls.txt"
 
-nuclei -update-templates -silent 2>> "$OUT_DIR/logs/nuclei.err" || true
-nuclei -l "$OUT_DIR/live_urls.txt" \
+sort -u "$OUT_DIR/live_urls.txt" | head -n "$NUCLEI_MAX_TARGETS" > "$OUT_DIR/raw/nuclei-input.txt"
+timeout 180s nuclei -update-templates -silent 2>> "$OUT_DIR/logs/nuclei.err" || true
+timeout "${NUCLEI_SCAN_TIMEOUT_SECONDS}s" nuclei -l "$OUT_DIR/raw/nuclei-input.txt" \
   -t "$HOME/nuclei-templates/http/exposures/" \
   -t "$HOME/nuclei-templates/http/secrets/" \
   -jsonl -silent -retries 1 -timeout 10 -rl "$NUCLEI_RATE_LIMIT" \
@@ -404,11 +409,13 @@ Edit these values in `.github/workflows/secret-scan.yml`:
 OUT_DIR: scan-output
 HTTPX_RATE_LIMIT: "75"
 NUCLEI_RATE_LIMIT: "25"
+NUCLEI_MAX_TARGETS: "75"
+NUCLEI_SCAN_TIMEOUT_SECONDS: "1200"
 FFUF_RATE_LIMIT: "20"
 FFUF_THREADS: "10"
 ```
 
-Lower the values if a program has strict rate limits.
+Lower the rate values if a program has strict rate limits. Lower `NUCLEI_MAX_TARGETS` or `NUCLEI_SCAN_TIMEOUT_SECONDS` if Nuclei is still too slow for a broad target set.
 
 ## 11. Slack Notification
 
