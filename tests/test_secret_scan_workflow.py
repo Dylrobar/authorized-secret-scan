@@ -433,6 +433,7 @@ def test_target_normalization_and_reporting_smoke() -> None:
             {
                 "OUT_DIR": "scan-output",
                 "MANUAL_TARGET": "",
+                "TARGET_ORDER_INPUT": "file",
                 "GITHUB_OUTPUT": str(work / "github-output"),
             }
         )
@@ -505,6 +506,88 @@ def test_prepare_targets_honors_custom_out_dir() -> None:
 
         assert (work / "custom-output" / "domains.txt").read_text(encoding="utf-8") == "example.com\n"
         assert not (work / "scan-output" / "domains.txt").exists()
+
+
+def test_prepare_targets_reads_custom_target_file_and_slices_batches() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        work = pathlib.Path(td)
+        scripts_dir = work / "scripts"
+        scripts_dir.mkdir()
+        scripts = extract_run_scripts(scripts_dir)
+        prepare = find_script(scripts, "Prepare_authorized_target_list")
+
+        (work / "ranked-targets.txt").write_text(
+            "\n".join(f"target-{index:02d}.example.com" for index in range(1, 31)) + "\n",
+            encoding="utf-8",
+        )
+        env = os.environ.copy()
+        env.update(
+            {
+                "OUT_DIR": "scan-output",
+                "MANUAL_TARGET": "",
+                "TARGET_FILE_INPUT": "ranked-targets.txt",
+                "BATCH_SIZE_INPUT": "25",
+                "BATCH_NUMBER_INPUT": "2",
+                "GITHUB_OUTPUT": str(work / "github-output"),
+            }
+        )
+        subprocess.run(["bash", str(prepare)], cwd=work, env=env, check=True)
+
+        assert (work / "scan-output" / "domains.txt").read_text(encoding="utf-8").splitlines() == [
+            "target-26.example.com",
+            "target-27.example.com",
+            "target-28.example.com",
+            "target-29.example.com",
+            "target-30.example.com",
+        ]
+        batch = json.loads((work / "scan-output" / "raw" / "target_batch.json").read_text(encoding="utf-8"))
+        assert batch["target_file"] == "ranked-targets.txt"
+        assert batch["batch_size"] == 25
+        assert batch["batch_number"] == 2
+        assert batch["valid_targets_total"] == 30
+        assert batch["selected_targets"] == 5
+
+
+def test_prepare_targets_ranks_high_value_targets_before_batching() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        work = pathlib.Path(td)
+        scripts_dir = work / "scripts"
+        scripts_dir.mkdir()
+        scripts = extract_run_scripts(scripts_dir)
+        prepare = find_script(scripts, "Prepare_authorized_target_list")
+
+        (work / "targets.txt").write_text(
+            "\n".join(
+                [
+                    "static.example.com",
+                    "cdn.example.com",
+                    "payments.example.com",
+                    "admin.example.com",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        env = os.environ.copy()
+        env.update(
+            {
+                "OUT_DIR": "scan-output",
+                "MANUAL_TARGET": "",
+                "TARGET_FILE_INPUT": "targets.txt",
+                "TARGET_ORDER_INPUT": "ranked",
+                "BATCH_SIZE_INPUT": "2",
+                "BATCH_NUMBER_INPUT": "1",
+                "GITHUB_OUTPUT": str(work / "github-output"),
+            }
+        )
+        subprocess.run(["bash", str(prepare)], cwd=work, env=env, check=True)
+
+        assert (work / "scan-output" / "domains.txt").read_text(encoding="utf-8").splitlines() == [
+            "payments.example.com",
+            "admin.example.com",
+        ]
+        batch = json.loads((work / "scan-output" / "raw" / "target_batch.json").read_text(encoding="utf-8"))
+        assert batch["target_order"] == "ranked"
 
 
 def test_collect_candidate_responses_honors_custom_out_dir() -> None:
