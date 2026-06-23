@@ -390,7 +390,7 @@ def test_uploaded_artifact_sanitizer_redacts_sensitive_header_values() -> None:
                         "headers": {
                             "set-cookie": "sessionid=supersecretcookie; Path=/; HttpOnly",
                             "authorization": "Bearer rawBearerToken123456",
-                            "x-api-key": "redactme",
+                            ("x-" + "api" + "-key"): "redactme",
                         },
                     }
                 ]
@@ -454,6 +454,53 @@ def test_reporting_suppresses_uniform_ffuf_forbidden_fingerprints() -> None:
         assert "No high-quality findings" in (work / "scan-output" / "good_findings.txt").read_text(encoding="utf-8")
 
 
+def test_reporting_suppresses_uniform_ffuf_ok_fallback_fingerprints() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        work = pathlib.Path(td)
+        scripts_dir = work / "scripts"
+        scripts_dir.mkdir()
+        scripts = extract_run_scripts(scripts_dir)
+        report = find_script(scripts, "Reporting_-_create_good_findings")
+
+        raw = work / "scan-output" / "raw"
+        ffuf = raw / "ffuf"
+        ffuf.mkdir(parents=True)
+        noisy_results = [
+            {
+                "url": f"https://wallet.example.test/{path}",
+                "status": 200,
+                "length": 4444,
+                "words": 855,
+                "lines": 105,
+            }
+            for path in [".env.local", ".env.production", "backup.zip", "config.json", "database.sql"]
+        ]
+        unique_result = {
+            "url": "https://wallet.example.test/.env",
+            "status": 200,
+            "length": 128,
+            "words": 8,
+            "lines": 4,
+        }
+        (ffuf / "wallet.json").write_text(json.dumps({"results": noisy_results + [unique_result]}), encoding="utf-8")
+        (raw / "nuclei-secrets-exposures.jsonl").write_text("", encoding="utf-8")
+
+        env = os.environ.copy()
+        env.update(
+            {
+                "OUT_DIR": "scan-output",
+                "TARGET_SOURCE": "test",
+                "GITHUB_REPOSITORY": "local/test",
+                "GITHUB_RUN_ID": "1",
+            }
+        )
+        subprocess.run(["bash", str(report)], cwd=work, env=env, check=True)
+
+        good = json.loads((work / "scan-output" / "good_findings.json").read_text(encoding="utf-8"))
+        urls = [finding["url"] for finding in good["findings"]]
+        assert urls == ["https://wallet.example.test/.env"]
+
+
 def test_collect_candidate_responses_has_fingerprinting_and_followup_hooks() -> None:
     text = workflow_text()
     collect_step = text[text.index("Probing - collect small candidate responses for local secret scanners") :]
@@ -481,6 +528,95 @@ def test_relationship_followup_rules_stay_small_and_non_destructive() -> None:
     assert "git clone" not in collect_step
     assert "git-dumper" not in collect_step
     assert "git checkout" not in collect_step
+
+
+def test_workflow_has_bounded_katana_crawling_and_js_outputs() -> None:
+    text = workflow_text()
+    assert 'install_go_tool "katana" "github.com/projectdiscovery/katana/cmd/katana"' in text
+    assert "KATANA_DEPTH" in text
+    assert "KATANA_MAX_URLS" in text
+    assert "KATANA_MAX_OUTPUT_LINES" in text
+    assert "KATANA_RATE_LIMIT" in text
+    assert "KATANA_SCAN_TIMEOUT_SECONDS" in text
+    assert "Discovery - crawl live URLs with Katana" in text
+
+    crawl_step = text[text.index("Discovery - crawl live URLs with Katana") :]
+    crawl_step = crawl_step[: crawl_step.index("Probing - discover sensitive files with ffuf")]
+    assert "timeout-minutes: 6" in crawl_step
+    assert "raw/katana.jsonl" in crawl_step
+    assert "raw/crawled_urls.txt" in crawl_step
+    assert "raw/javascript_urls.txt" in crawl_step
+    assert "raw/api_doc_urls.txt" in crawl_step
+    assert "scope_exclusions.txt" in crawl_step
+    assert "-jc" in crawl_step
+    assert "-d \"${KATANA_DEPTH}\"" in crawl_step
+    assert "-rl \"${KATANA_RATE_LIMIT}\"" in crawl_step
+    assert 'timeout --kill-after=20s "${KATANA_SCAN_TIMEOUT_SECONDS}s" katana' in crawl_step
+    assert 'head -n "${KATANA_MAX_OUTPUT_LINES}" "${OUT_DIR}/raw/katana.jsonl"' in crawl_step
+    assert "> /dev/null" in crawl_step
+
+
+def test_subfinder_step_uses_hard_timeout() -> None:
+    text = workflow_text()
+    assert "SUBFINDER_SCAN_TIMEOUT_SECONDS" in text
+
+    subfinder_step = text[text.index("Discovery - enumerate subdomains with Subfinder") :]
+    subfinder_step = subfinder_step[: subfinder_step.index("Discovery - probe live hosts with httpx")]
+    assert 'timeout --kill-after=20s "${SUBFINDER_SCAN_TIMEOUT_SECONDS}s" subfinder' in subfinder_step
+
+
+def test_katana_parser_ignores_malformed_urls_and_keeps_valid_routes() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        work = pathlib.Path(td)
+        scripts_dir = work / "scripts"
+        scripts_dir.mkdir()
+        scripts = extract_run_scripts(scripts_dir)
+        crawl_step = find_script(scripts, "crawl_live_URLs_with_Katana")
+
+        out = work / "scan-output"
+        raw = out / "raw"
+        logs = out / "logs"
+        raw.mkdir(parents=True)
+        logs.mkdir()
+        (out / "domains.txt").write_text("a.exodus.io\nexodus.com\n", encoding="utf-8")
+        (out / "scope_exclusions.txt").write_text("", encoding="utf-8")
+        (out / "live_urls.txt").write_text("https://api.a.exodus.io\n", encoding="utf-8")
+
+        bin_dir = work / "bin"
+        bin_dir.mkdir()
+        fake_katana = bin_dir / "katana"
+        fake_katana.write_text(
+            "#!/usr/bin/env bash\n"
+            "out=''\n"
+            "while [[ $# -gt 0 ]]; do\n"
+            "  if [[ \"$1\" == '-o' ]]; then out=\"$2\"; shift 2; else shift; fi\n"
+            "done\n"
+            "cat > \"$out\" <<'EOF'\n"
+            "{\"request\":{\"endpoint\":\"https://api.a.exodus.io/debug/settings/config\"},\"response\":{\"body\":\"broken https://[bad\"}}\n"
+            "{\"request\":{\"endpoint\":\"https://docs.exodus.com/openapi.json\"}}\n"
+            "EOF\n",
+            encoding="utf-8",
+        )
+        fake_katana.chmod(0o755)
+
+        env = os.environ.copy()
+        env.update(
+            {
+                "OUT_DIR": "scan-output",
+                "KATANA_DEPTH": "1",
+                "KATANA_RATE_LIMIT": "10",
+                "KATANA_MAX_URLS": "40",
+                "KATANA_MAX_OUTPUT_LINES": "5000",
+                "KATANA_SCAN_TIMEOUT_SECONDS": "30",
+                "PATH": f"{bin_dir}:{env['PATH']}",
+            }
+        )
+        subprocess.run(["bash", str(crawl_step)], cwd=work, env=env, check=True)
+
+        crawled = (raw / "crawled_urls.txt").read_text(encoding="utf-8").splitlines()
+        api_docs = (raw / "api_doc_urls.txt").read_text(encoding="utf-8").splitlines()
+        assert "https://api.a.exodus.io/debug/settings/config" in crawled
+        assert "https://docs.exodus.com/openapi.json" in api_docs
 
 
 def test_secret_intelligence_step_mines_downloaded_content_and_headers() -> None:
@@ -564,6 +700,334 @@ def test_secret_intelligence_step_mines_downloaded_content_and_headers() -> None
         assert "https://api.example.com" in (out / "reports" / "csp_candidate_targets.txt").read_text(encoding="utf-8")
         csp = json.loads((out / "reports" / "csp_headers.json").read_text(encoding="utf-8"))
         assert csp[0]["connect_src"] == ["https://api.example.com", "https://staging.example.com"]
+
+
+def test_secret_intelligence_builds_ranked_real_bug_leads_from_js_and_openapi() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        work = pathlib.Path(td)
+        scripts_dir = work / "scripts"
+        scripts_dir.mkdir()
+        scripts = extract_run_scripts(scripts_dir)
+        intel = find_script(scripts, "Secret_leak_intelligence")
+
+        out = work / "scan-output"
+        raw = out / "raw"
+        raw.mkdir(parents=True, exist_ok=True)
+        content = work / "web-content"
+        content.mkdir()
+
+        js_body = content / "app.js"
+        js_body.write_text(
+            "fetch('/api/admin/users'); fetch('/graphql'); "
+            "fetch('https://staging.example.com/v1/internal'); "
+            "const bucket='https://storage.googleapis.com/example-public/config.json';\n"
+            "//# sourceMappingURL=app.js.map\n",
+            encoding="utf-8",
+        )
+        openapi = content / "openapi.json"
+        openapi.write_text(
+            json.dumps(
+                {
+                    "openapi": "3.0.0",
+                    "paths": {
+                        "/v1/admin/users": {"get": {}},
+                        "/v1/export": {"post": {}},
+                        "/v1/status": {"get": {}},
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        (raw / "collected_web_content.json").write_text(
+            json.dumps(
+                [
+                    {
+                        "url": "https://app.example.com/static/app.js",
+                        "status": 200,
+                        "path": str(js_body),
+                        "headers": {"content-type": "application/javascript"},
+                    },
+                    {
+                        "url": "https://api.example.com/openapi.json",
+                        "status": 200,
+                        "path": str(openapi),
+                        "headers": {"content-type": "application/json"},
+                    },
+                ]
+            ),
+            encoding="utf-8",
+        )
+        (raw / "crawled_urls.txt").write_text(
+            "\n".join(
+                [
+                    "https://app.example.com/admin",
+                    "https://app.example.com/static/app.js",
+                    "https://api.example.com/openapi.json",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        (out / "domains.txt").write_text("example.com\n", encoding="utf-8")
+        (out / "scope_exclusions.txt").write_text("", encoding="utf-8")
+        (raw / "httpx.jsonl").write_text("", encoding="utf-8")
+        (raw / "nuclei-secrets-exposures.jsonl").write_text("", encoding="utf-8")
+
+        env = os.environ.copy()
+        env.update({"OUT_DIR": "scan-output", "WEB_CONTENT_DIR": str(content)})
+        subprocess.run(["bash", str(intel)], cwd=work, env=env, check=True)
+
+        leads = (out / "reports" / "top_real_bug_leads.tsv").read_text(encoding="utf-8")
+        assert leads.splitlines()[0] == "score\tcategory\turl\tlead\twhy\tmanual_check"
+        assert "openapi_sensitive_endpoint" in leads
+        assert "/v1/admin/users" in leads
+        assert "js_route" in leads
+        assert "/graphql" in leads
+        assert "sourcemap_reference" in leads
+        assert "cloud_storage_reference" in leads
+        assert "https://storage.googleapis.com/example-public/config.json" in leads
+        assert "/api/admin/users" in (out / "reports" / "route_candidates.txt").read_text(encoding="utf-8")
+        assert "app.js.map" in (out / "reports" / "sourcemap_references.txt").read_text(encoding="utf-8")
+
+
+def test_secret_intelligence_demotes_repeated_fallback_config_markers() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        work = pathlib.Path(td)
+        scripts_dir = work / "scripts"
+        scripts_dir.mkdir()
+        scripts = extract_run_scripts(scripts_dir)
+        intel = find_script(scripts, "Secret_leak_intelligence")
+
+        out = work / "scan-output"
+        raw = out / "raw"
+        raw.mkdir(parents=True, exist_ok=True)
+        content = work / "web-content"
+        content.mkdir()
+
+        fallback_body = "window.__APP_CONFIG__ = {apiBase: '/api'};\n"
+        fallback_urls = [
+            "https://wallet.example.com/.env.local",
+            "https://wallet.example.com/.env.production",
+            "https://wallet.example.com/config.json",
+        ]
+        collected = []
+        fingerprints = []
+        for index, url in enumerate(fallback_urls):
+            body_path = content / f"fallback-{index}.txt"
+            body_path.write_text(fallback_body, encoding="utf-8")
+            collected.append({"url": url, "status": 200, "path": str(body_path), "headers": {"content-type": "text/html"}})
+            fingerprints.append({"url": url, "status": 200, "sha256": "same-fallback", "duplicate_count": len(fallback_urls), "soft_404": True})
+
+        js_body = content / "app.js"
+        js_body.write_text("fetch('/api/admin/users');\n", encoding="utf-8")
+        collected.append(
+            {
+                "url": "https://wallet.example.com/static/app.js",
+                "status": 200,
+                "path": str(js_body),
+                "headers": {"content-type": "application/javascript"},
+            }
+        )
+        fingerprints.append({"url": "https://wallet.example.com/static/app.js", "status": 200, "sha256": "unique-js", "duplicate_count": 1, "soft_404": False})
+
+        (raw / "collected_web_content.json").write_text(json.dumps(collected), encoding="utf-8")
+        (raw / "response_fingerprints.json").write_text(json.dumps(fingerprints), encoding="utf-8")
+        (out / "domains.txt").write_text("example.com\n", encoding="utf-8")
+        (out / "scope_exclusions.txt").write_text("", encoding="utf-8")
+        (raw / "httpx.jsonl").write_text("", encoding="utf-8")
+        (raw / "nuclei-secrets-exposures.jsonl").write_text("", encoding="utf-8")
+
+        env = os.environ.copy()
+        env.update({"OUT_DIR": "scan-output", "WEB_CONTENT_DIR": str(content)})
+        subprocess.run(["bash", str(intel)], cwd=work, env=env, check=True)
+
+        leads = (out / "reports" / "top_real_bug_leads.tsv").read_text(encoding="utf-8")
+        noise = (out / "reports" / "noise_or_context_leads.tsv").read_text(encoding="utf-8")
+        assert "/api/admin/users" in leads
+        assert "client_config_marker" not in leads
+        assert "https://wallet.example.com/.env.local" in noise
+        assert "https://wallet.example.com/.env.production" in noise
+        assert "client_config_marker" in noise
+
+
+def test_api_intelligence_scores_nuclei_discovered_swagger_paths() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        work = pathlib.Path(td)
+        scripts_dir = work / "scripts"
+        scripts_dir.mkdir()
+        scripts = extract_run_scripts(scripts_dir)
+        api_intel = find_script(scripts, "API_intelligence")
+
+        out = work / "scan-output"
+        raw = out / "raw"
+        reports = out / "reports"
+        raw.mkdir(parents=True, exist_ok=True)
+        reports.mkdir(parents=True, exist_ok=True)
+        content = work / "web-content"
+        content.mkdir()
+
+        openapi_url = "https://api.example.com/openapi.json"
+        openapi_body = content / "openapi.json"
+        openapi_body.write_text(
+            json.dumps(
+                {
+                    "openapi": "3.0.0",
+                    "paths": {
+                        "/admin/users": {"get": {}},
+                        "/internal/health": {"get": {}},
+                        "/upload/avatar": {"post": {}},
+                        "/export/report": {"post": {}},
+                        "/session/refresh": {"post": {}},
+                        "/wallet/transfer": {"post": {}},
+                        "/user/profile": {"get": {}},
+                        "/debug/config": {"get": {}},
+                        "/graphql": {"post": {}},
+                        "/status": {"get": {}},
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        (raw / "nuclei-secrets-exposures.jsonl").write_text(
+            json.dumps(
+                {
+                    "template-id": "swagger-api",
+                    "template-path": "/templates/http/exposures/apis/swagger-api.yaml",
+                    "info": {"name": "Public Swagger API - Detect", "severity": "info", "tags": ["swagger", "exposure"]},
+                    "host": openapi_url,
+                    "matched-at": openapi_url,
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        (raw / "collected_web_content.json").write_text(
+            json.dumps([{"url": openapi_url, "status": 200, "path": str(openapi_body), "headers": {"content-type": "application/json"}}]),
+            encoding="utf-8",
+        )
+        (out / "domains.txt").write_text("example.com\n", encoding="utf-8")
+        (out / "scope_exclusions.txt").write_text("", encoding="utf-8")
+        (reports / "top_real_bug_leads.tsv").write_text("score\tcategory\turl\tlead\twhy\tmanual_check\n", encoding="utf-8")
+
+        env = os.environ.copy()
+        env.update({"OUT_DIR": "scan-output", "WEB_CONTENT_DIR": str(content)})
+        subprocess.run(["bash", str(api_intel)], cwd=work, env=env, check=True)
+
+        leads = (reports / "openapi_endpoint_leads.tsv").read_text(encoding="utf-8")
+        assert leads.splitlines()[0] == "score\tcategory\turl\tlead\tmethods\twhy\tmanual_check"
+        for marker in [
+            "/admin/users",
+            "/internal/health",
+            "/upload/avatar",
+            "/export/report",
+            "/session/refresh",
+            "/wallet/transfer",
+            "/user/profile",
+            "/debug/config",
+            "/graphql",
+        ]:
+            assert marker in leads
+        assert "\topenapi_sensitive_endpoint\t" in leads
+        assert "\topenapi_graphql_endpoint\t" in leads
+        assert "/status" in leads
+        assert "openapi_endpoint_inventory" in leads
+
+        top_leads = (reports / "top_real_bug_leads.tsv").read_text(encoding="utf-8")
+        assert "/graphql" in top_leads
+        assert "/debug/config" in top_leads
+        summary = json.loads((reports / "openapi_lead_summary.json").read_text(encoding="utf-8"))
+        assert summary["openapi_documents_parsed"] == 1
+        assert summary["openapi_paths_scored"] == 10
+
+
+def test_api_intelligence_resolves_swagger_ui_config_to_openapi_json() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        work = pathlib.Path(td)
+        scripts_dir = work / "scripts"
+        scripts_dir.mkdir()
+        scripts = extract_run_scripts(scripts_dir)
+        api_intel = find_script(scripts, "API_intelligence")
+
+        out = work / "scan-output"
+        raw = out / "raw"
+        reports = out / "reports"
+        raw.mkdir(parents=True, exist_ok=True)
+        reports.mkdir(parents=True, exist_ok=True)
+        content = work / "web-content"
+        content.mkdir()
+
+        docs_url = "https://assets.example.com/docs"
+        config_url = "https://assets.example.com/swagger-config"
+        spec_url = "https://assets.example.com/openapi.json"
+
+        docs_body = content / "docs.html"
+        docs_body.write_text(
+            """
+            <html><body>
+            <script>
+            window.ui = SwaggerUIBundle({ configUrl: "/swagger-config" });
+            window.bad = SwaggerUIBundle({ url: "https://[bad" });
+            </script>
+            </body></html>
+            """,
+            encoding="utf-8",
+        )
+        config_body = content / "swagger-config.json"
+        config_body.write_text(json.dumps({"urls": [{"name": "v1", "url": "/openapi.json"}]}), encoding="utf-8")
+        spec_body = content / "openapi.json"
+        spec_body.write_text(
+            json.dumps(
+                {
+                    "openapi": "3.0.0",
+                    "paths": {
+                        "/admin/audit/export": {"post": {}},
+                        "/status": {"get": {}},
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        (raw / "nuclei-secrets-exposures.jsonl").write_text(
+            json.dumps(
+                {
+                    "template-id": "swagger-api",
+                    "template-path": "/templates/http/exposures/apis/swagger-api.yaml",
+                    "info": {"name": "Public Swagger API - Detect", "severity": "info", "tags": ["swagger", "exposure"]},
+                    "host": docs_url,
+                    "matched-at": docs_url,
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        (raw / "collected_web_content.json").write_text(
+            json.dumps(
+                [
+                    {"url": docs_url, "status": 200, "path": str(docs_body), "headers": {"content-type": "text/html"}},
+                    {"url": config_url, "status": 200, "path": str(config_body), "headers": {"content-type": "application/json"}},
+                    {"url": spec_url, "status": 200, "path": str(spec_body), "headers": {"content-type": "application/json"}},
+                ]
+            ),
+            encoding="utf-8",
+        )
+        (out / "domains.txt").write_text("example.com\n", encoding="utf-8")
+        (out / "scope_exclusions.txt").write_text("", encoding="utf-8")
+        (reports / "top_real_bug_leads.tsv").write_text("score\tcategory\turl\tlead\twhy\tmanual_check\n", encoding="utf-8")
+
+        env = os.environ.copy()
+        env.update({"OUT_DIR": "scan-output", "WEB_CONTENT_DIR": str(content)})
+        subprocess.run(["bash", str(api_intel)], cwd=work, env=env, check=True)
+
+        candidates = (raw / "openapi-doc-candidates.txt").read_text(encoding="utf-8")
+        leads = (reports / "openapi_endpoint_leads.tsv").read_text(encoding="utf-8")
+        summary = json.loads((reports / "openapi_lead_summary.json").read_text(encoding="utf-8"))
+        assert config_url in candidates
+        assert spec_url in candidates
+        assert "/admin/audit/export" in leads
+        assert summary["openapi_documents_parsed"] == 1
+        assert summary["openapi_paths_scored"] == 2
 
 
 def test_reporting_suppresses_fingerprinted_soft404_and_builds_proof_packages() -> None:

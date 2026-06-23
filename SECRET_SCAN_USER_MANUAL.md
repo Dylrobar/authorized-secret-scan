@@ -209,6 +209,14 @@ Most important files:
 
 - `scan-output/good_findings.json` - structured high-quality findings.
 - `scan-output/good_findings.txt` - human-readable review list.
+- `scan-output/reports/top_real_bug_leads.tsv` - ranked manual-review leads from crawl, JS, API docs, CSP, mobile links, and cloud references.
+- `scan-output/reports/noise_or_context_leads.tsv` - demoted context leads, including repeated fallback-shaped client config markers that are useful background but not strong top leads.
+- `scan-output/reports/openapi_endpoint_leads.tsv` - scored endpoints parsed from public Swagger/OpenAPI docs, including specs resolved from Swagger UI/Redoc pages found by Nuclei or crawling.
+- `scan-output/reports/openapi_lead_summary.json` - count summary for OpenAPI document resolution, parsing, and endpoint scoring.
+- `scan-output/reports/route_candidates.txt` - route/API paths extracted from JavaScript, OpenAPI, and crawler output.
+- `scan-output/reports/sourcemap_references.txt` - JavaScript sourcemap references for manual review.
+- `scan-output/reports/cloud_asset_references.txt` - cloud storage/CDN URLs found in downloaded content.
+- `scan-output/reports/bug_lead_summary.json` - counts for the ranked lead pipeline.
 - `scan-output/reports/good_findings.json` - copy of structured findings.
 - `scan-output/reports/good_findings.txt` - copy of human-readable findings.
 - `scan-output/reports/run_manifest.json` - run metadata and counts.
@@ -219,6 +227,12 @@ Most important files:
 - `scan-output/raw/excluded_live_urls.json` - redirected/final live URLs removed by the denylist.
 - `scan-output/raw/nuclei-input.txt` - bounded URL list scanned by Nuclei.
 - `scan-output/raw/nuclei-input-meta.json` - live URL count and Nuclei cap used by the run.
+- `scan-output/raw/katana.jsonl` - bounded Katana crawl output.
+- `scan-output/raw/crawled_urls.txt` - in-scope URLs extracted from Katana.
+- `scan-output/raw/javascript_urls.txt` - in-scope JavaScript URLs selected for content mining.
+- `scan-output/raw/api_doc_urls.txt` - in-scope API documentation URLs selected for content mining.
+- `scan-output/raw/openapi-doc-candidates.txt` - Swagger/OpenAPI document URLs gathered from crawl, Nuclei findings, Swagger UI config, and common same-origin spec paths.
+- `scan-output/raw/openapi-doc-fetch-log.json` - cached/fetched/skipped status for OpenAPI documents.
 - `scan-output/raw/` - raw scanner outputs.
 - `scan-output/logs/` - tool install/version/error logs.
 
@@ -231,6 +245,11 @@ jq '.summary' scan-output/good_findings.json
 sed -n '1,160p' scan-output/good_findings.txt
 jq '.counts' scan-output/reports/run_manifest.json
 jq '.rate_limits' scan-output/reports/run_manifest.json
+jq . scan-output/reports/bug_lead_summary.json
+jq . scan-output/reports/openapi_lead_summary.json
+column -t -s $'\t' scan-output/reports/top_real_bug_leads.tsv | sed -n '1,40p'
+column -t -s $'\t' scan-output/reports/noise_or_context_leads.tsv | sed -n '1,40p'
+column -t -s $'\t' scan-output/reports/openapi_endpoint_leads.tsv | sed -n '1,80p'
 ```
 
 Review skipped or invalid targets:
@@ -299,6 +318,7 @@ export PATH="$HOME/go/bin:$PATH"
 
 go install github.com/projectdiscovery/subfinder/v2/cmd/subfinder@latest
 go install github.com/projectdiscovery/httpx/cmd/httpx@latest
+go install github.com/projectdiscovery/katana/cmd/katana@latest
 go install github.com/projectdiscovery/nuclei/v3/cmd/nuclei@latest
 go install github.com/ffuf/ffuf/v2@latest
 go install github.com/trufflesecurity/trufflehog/v3@latest
@@ -306,6 +326,7 @@ go install github.com/gitleaks/gitleaks/v8@latest
 
 subfinder -version
 "$HOME/go/bin/httpx" -version
+katana -version
 nuclei -version
 ffuf -V
 trufflehog --version
@@ -326,6 +347,7 @@ $env:Path = "$goBin;$env:Path"
 
 go install github.com/projectdiscovery/subfinder/v2/cmd/subfinder@latest
 go install github.com/projectdiscovery/httpx/cmd/httpx@latest
+go install github.com/projectdiscovery/katana/cmd/katana@latest
 go install github.com/projectdiscovery/nuclei/v3/cmd/nuclei@latest
 go install github.com/ffuf/ffuf/v2@latest
 go install github.com/trufflesecurity/trufflehog/v3@latest
@@ -340,6 +362,12 @@ These commands mirror the main workflow stages for a single authorized domain. T
 export TARGET_DOMAIN="example.com"
 export OUT_DIR="scan-output-local/$(date +%Y%m%d-%H%M%S)"
 export HTTPX_RATE_LIMIT="75"
+export SUBFINDER_SCAN_TIMEOUT_SECONDS="180"
+export KATANA_RATE_LIMIT="10"
+export KATANA_DEPTH="1"
+export KATANA_MAX_URLS="40"
+export KATANA_MAX_OUTPUT_LINES="5000"
+export KATANA_SCAN_TIMEOUT_SECONDS="180"
 export NUCLEI_RATE_LIMIT="25"
 export NUCLEI_MAX_TARGETS="75"
 export NUCLEI_SCAN_TIMEOUT_SECONDS="1200"
@@ -348,12 +376,22 @@ export FFUF_THREADS="10"
 mkdir -p "$OUT_DIR/raw/ffuf" "$OUT_DIR/logs" "$OUT_DIR/wordlists"
 printf '%s\n' "$TARGET_DOMAIN" > "$OUT_DIR/domains.txt"
 
-subfinder -dL "$OUT_DIR/domains.txt" -all -silent -json -o "$OUT_DIR/raw/subfinder.jsonl" 2> "$OUT_DIR/logs/subfinder.err" || true
+timeout --kill-after=20s "${SUBFINDER_SCAN_TIMEOUT_SECONDS}s" subfinder -dL "$OUT_DIR/domains.txt" -all -silent -json -o "$OUT_DIR/raw/subfinder.jsonl" 2> "$OUT_DIR/logs/subfinder.err" || true
 jq -r '.host? // .Host? // empty' "$OUT_DIR/raw/subfinder.jsonl" 2>/dev/null | sort -u > "$OUT_DIR/subdomains.txt"
 cat "$OUT_DIR/domains.txt" "$OUT_DIR/subdomains.txt" | sed '/^$/d' | sort -u > "$OUT_DIR/all_hosts.txt"
 
 "$HOME/go/bin/httpx" -l "$OUT_DIR/all_hosts.txt" -json -silent -follow-redirects -status-code -title -tech-detect -web-server -content-length -ip -cdn -rate "$HTTPX_RATE_LIMIT" -timeout 10 -retries 1 -o "$OUT_DIR/raw/httpx.jsonl" 2> "$OUT_DIR/logs/httpx.err" || true
 jq -r '.url? // empty' "$OUT_DIR/raw/httpx.jsonl" 2>/dev/null | sort -u > "$OUT_DIR/live_urls.txt"
+
+head -n "$KATANA_MAX_URLS" "$OUT_DIR/live_urls.txt" > "$OUT_DIR/raw/crawl-input.txt"
+timeout --kill-after=20s "${KATANA_SCAN_TIMEOUT_SECONDS}s" katana -list "$OUT_DIR/raw/crawl-input.txt" -silent -jsonl -jc -d "$KATANA_DEPTH" -rl "$KATANA_RATE_LIMIT" -o "$OUT_DIR/raw/katana.jsonl" > /dev/null 2> "$OUT_DIR/logs/katana.err" || true
+if [ -s "$OUT_DIR/raw/katana.jsonl" ]; then
+  head -n "$KATANA_MAX_OUTPUT_LINES" "$OUT_DIR/raw/katana.jsonl" > "$OUT_DIR/raw/katana.trimmed.jsonl"
+  mv "$OUT_DIR/raw/katana.trimmed.jsonl" "$OUT_DIR/raw/katana.jsonl"
+fi
+jq -r '.request.endpoint? // .url? // .endpoint? // empty' "$OUT_DIR/raw/katana.jsonl" 2>/dev/null | sort -u > "$OUT_DIR/raw/crawled_urls.txt"
+grep -Ei '\.m?js($|\?)|/_next/static/|/_nuxt/' "$OUT_DIR/raw/crawled_urls.txt" > "$OUT_DIR/raw/javascript_urls.txt" || true
+grep -Ei 'swagger|openapi|api-docs|/docs|/redoc' "$OUT_DIR/raw/crawled_urls.txt" > "$OUT_DIR/raw/api_doc_urls.txt" || true
 
 cat > "$OUT_DIR/wordlists/sensitive-files.txt" <<'EOF'
 .env
@@ -408,14 +446,24 @@ Edit these values in `.github/workflows/secret-scan.yml`:
 ```yaml
 OUT_DIR: scan-output
 HTTPX_RATE_LIMIT: "75"
+SUBFINDER_SCAN_TIMEOUT_SECONDS: "180"
+KATANA_RATE_LIMIT: "10"
+KATANA_DEPTH: "1"
+KATANA_MAX_URLS: "40"
+KATANA_MAX_OUTPUT_LINES: "5000"
+KATANA_SCAN_TIMEOUT_SECONDS: "180"
 NUCLEI_RATE_LIMIT: "25"
 NUCLEI_MAX_TARGETS: "75"
 NUCLEI_SCAN_TIMEOUT_SECONDS: "1200"
 FFUF_RATE_LIMIT: "20"
 FFUF_THREADS: "10"
+JS_FETCH_MAX: "80"
+OPENAPI_FETCH_MAX: "25"
+OPENAPI_FETCH_TIMEOUT_SECONDS: "5"
+TOP_LEADS_MAX: "75"
 ```
 
-Lower the rate values if a program has strict rate limits. Lower `NUCLEI_MAX_TARGETS` or `NUCLEI_SCAN_TIMEOUT_SECONDS` if Nuclei is still too slow for a broad target set.
+Lower the rate values if a program has strict rate limits. Lower `SUBFINDER_SCAN_TIMEOUT_SECONDS`, `KATANA_DEPTH`, `KATANA_MAX_URLS`, `KATANA_MAX_OUTPUT_LINES`, `KATANA_SCAN_TIMEOUT_SECONDS`, `OPENAPI_FETCH_MAX`, `NUCLEI_MAX_TARGETS`, or `NUCLEI_SCAN_TIMEOUT_SECONDS` if a broad target set is too slow.
 
 ## 11. Slack Notification
 
