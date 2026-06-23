@@ -1,0 +1,11 @@
+# Generated from scopes_for_exodus_at_2026-06-23_01_49_38_UTC.csv.
+# Exact hosts and simple wildcard host patterns are filtered by the workflow.
+support.exodus.com
+get.exodus.*
+support-helpers.a.exodus.io
+www.exodus.com
+slack-invite.exodus.com
+*.atp-exodus.com
+exodus.atlassian.net
+exodusstore.blob.core.windows.net
+safeguard.a.exodus.io

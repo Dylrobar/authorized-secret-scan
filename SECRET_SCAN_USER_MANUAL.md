@@ -8,6 +8,7 @@ Only run this against targets you are explicitly authorized to test.
 
 - `.github/workflows/secret-scan.yml` - main GitHub Actions workflow.
 - `targets.txt` - optional target list in the repo root; one domain or URL per line.
+- `targets_excluded.txt` - optional exact-host and wildcard denylist for explicit out-of-scope assets.
 - `tests/test_secret_scan_workflow.py` - offline regression tests for the workflow.
 - `.gitignore` - ignores Python cache files and local `scan-output/`.
 
@@ -34,6 +35,11 @@ cat > targets.txt <<'EOF'
 example.com
 https://api.example.org
 EOF
+
+cat > targets_excluded.txt <<'EOF'
+support.example.com
+*.third-party-example.net
+EOF
 ```
 
 PowerShell version:
@@ -43,12 +49,17 @@ PowerShell version:
   "example.com",
   "https://api.example.org"
 ) | Set-Content -Encoding utf8 targets.txt
+
+@(
+  "support.example.com",
+  "*.third-party-example.net"
+) | Set-Content -Encoding utf8 targets_excluded.txt
 ```
 
 Commit and push the workflow:
 
 ```bash
-git add .github/workflows/secret-scan.yml tests/test_secret_scan_workflow.py .gitignore targets.txt SECRET_SCAN_USER_MANUAL.md
+git add .github/workflows/secret-scan.yml tests/test_secret_scan_workflow.py .gitignore targets.txt targets_excluded.txt SECRET_SCAN_USER_MANUAL.md
 git commit -m "Add authorized secret exposure scan workflow"
 git push
 ```
@@ -87,7 +98,7 @@ python3 -m pytest tests/test_secret_scan_workflow.py -q
 Expected test result:
 
 ```text
-12 passed
+20 passed
 ```
 
 ## 4. GitHub Actions Usage
@@ -156,6 +167,7 @@ The workflow normalizes:
 
 - `*.example.org` to `example.org`.
 - URLs to their host and seed URL.
+- Exact hosts and simple wildcard patterns from `targets_excluded.txt` out of discovery and httpx inputs.
 - Invalid lines into `scan-output/raw/skipped_targets.json`.
 
 ## 5. Watch And Download Runs
@@ -201,6 +213,10 @@ Most important files:
 - `scan-output/reports/good_findings.txt` - copy of human-readable findings.
 - `scan-output/reports/run_manifest.json` - run metadata and counts.
 - `scan-output/reports/artifact_sanitization.json` - upload redaction summary.
+- `scan-output/scope_exclusions.txt` - normalized denylist used by the run.
+- `scan-output/raw/excluded_hosts.json` - discovered hosts removed by the denylist.
+- `scan-output/raw/excluded_httpx_inputs.json` - httpx inputs removed by the denylist.
+- `scan-output/raw/excluded_live_urls.json` - redirected/final live URLs removed by the denylist.
 - `scan-output/raw/` - raw scanner outputs.
 - `scan-output/logs/` - tool install/version/error logs.
 

@@ -590,6 +590,140 @@ def test_prepare_targets_ranks_high_value_targets_before_batching() -> None:
         assert batch["target_order"] == "ranked"
 
 
+def test_discovery_and_httpx_inputs_honor_scope_exclusions() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        work = pathlib.Path(td)
+        scripts_dir = work / "scripts"
+        scripts_dir.mkdir()
+        scripts = extract_run_scripts(scripts_dir)
+        prepare = find_script(scripts, "Prepare_authorized_target_list")
+        subfinder_step = find_script(scripts, "enumerate_subdomains")
+        httpx_step = find_script(scripts, "probe_live_hosts")
+
+        (work / "targets.txt").write_text("*.exodus.com\n", encoding="utf-8")
+        (work / "targets_excluded.txt").write_text(
+            "support.exodus.com\nget.exodus.*\n*.blocked.example\n",
+            encoding="utf-8",
+        )
+        env = os.environ.copy()
+        env.update(
+            {
+                "OUT_DIR": "scan-output",
+                "MANUAL_TARGET": "",
+                "TARGET_FILE_INPUT": "targets.txt",
+                "TARGET_ORDER_INPUT": "file",
+                "GITHUB_OUTPUT": str(work / "github-output"),
+            }
+        )
+        subprocess.run(["bash", str(prepare)], cwd=work, env=env, check=True)
+
+        bin_dir = work / "bin"
+        bin_dir.mkdir()
+        fake_subfinder = bin_dir / "subfinder"
+        fake_subfinder.write_text(
+            "#!/usr/bin/env bash\n"
+            "out=''\n"
+            "while [[ $# -gt 0 ]]; do\n"
+            "  if [[ \"$1\" == '-o' ]]; then out=\"$2\"; shift 2; else shift; fi\n"
+            "done\n"
+            "cat > \"$out\" <<'EOF'\n"
+            "{\"host\":\"app.exodus.com\"}\n"
+            "{\"host\":\"support.exodus.com\"}\n"
+            "{\"host\":\"get.exodus.com\"}\n"
+            "{\"host\":\"api.blocked.example\"}\n"
+            "EOF\n",
+            encoding="utf-8",
+        )
+        fake_subfinder.chmod(0o755)
+        env.update({"PATH": f"{bin_dir}:{env['PATH']}"})
+        subprocess.run(["bash", str(subfinder_step)], cwd=work, env=env, check=True)
+
+        all_hosts = (work / "scan-output" / "all_hosts.txt").read_text(encoding="utf-8").splitlines()
+        assert all_hosts == ["app.exodus.com", "exodus.com"]
+        excluded = json.loads((work / "scan-output" / "raw" / "excluded_hosts.json").read_text(encoding="utf-8"))
+        assert {item["host"] for item in excluded} == {
+            "api.blocked.example",
+            "get.exodus.com",
+            "support.exodus.com",
+        }
+
+        fake_httpx = bin_dir / "httpx"
+        fake_httpx.write_text(
+            "#!/usr/bin/env bash\n"
+            "if [[ \"$*\" == *\"-version\"* ]]; then echo 'httpx 0.28.0'; exit 0; fi\n"
+            "exit 1\n",
+            encoding="utf-8",
+        )
+        fake_httpx.chmod(0o755)
+        (work / "scan-output" / "seed_urls.txt").write_text(
+            "https://support.exodus.com\nhttps://app.exodus.com\n",
+            encoding="utf-8",
+        )
+        subprocess.run(["bash", str(httpx_step)], cwd=work, env=env, check=True)
+
+        httpx_input = (work / "scan-output" / "httpx-input.txt").read_text(encoding="utf-8").splitlines()
+        assert httpx_input == ["app.exodus.com", "exodus.com", "https://app.exodus.com"]
+
+
+def test_httpx_outputs_do_not_reintroduce_scope_exclusions() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        work = pathlib.Path(td)
+        scripts_dir = work / "scripts"
+        scripts_dir.mkdir()
+        scripts = extract_run_scripts(scripts_dir)
+        prepare = find_script(scripts, "Prepare_authorized_target_list")
+        httpx_step = find_script(scripts, "probe_live_hosts")
+
+        (work / "targets.txt").write_text("exodus.com\n", encoding="utf-8")
+        (work / "targets_excluded.txt").write_text("support.exodus.com\n", encoding="utf-8")
+        env = os.environ.copy()
+        env.update(
+            {
+                "OUT_DIR": "scan-output",
+                "MANUAL_TARGET": "",
+                "TARGET_FILE_INPUT": "targets.txt",
+                "TARGET_ORDER_INPUT": "file",
+                "GITHUB_OUTPUT": str(work / "github-output"),
+                "HTTPX_RATE_LIMIT": "75",
+                "HOME": str(work / "home"),
+            }
+        )
+        subprocess.run(["bash", str(prepare)], cwd=work, env=env, check=True)
+        out = work / "scan-output"
+        (out / "all_hosts.txt").write_text("exodus.com\n", encoding="utf-8")
+
+        bin_dir = work / "bin"
+        bin_dir.mkdir()
+        fake_httpx = bin_dir / "httpx"
+        fake_httpx.write_text(
+            "#!/usr/bin/env bash\n"
+            "if [[ \"$*\" == *\"-version\"* ]]; then echo 'projectdiscovery httpx'; exit 0; fi\n"
+            "out=''\n"
+            "while [[ $# -gt 0 ]]; do\n"
+            "  if [[ \"$1\" == '-o' ]]; then out=\"$2\"; shift 2; else shift; fi\n"
+            "done\n"
+            "cat > \"$out\" <<'EOF'\n"
+            "{\"url\":\"https://support.exodus.com\"}\n"
+            "{\"url\":\"https://app.exodus.com\"}\n"
+            "EOF\n",
+            encoding="utf-8",
+        )
+        fake_httpx.chmod(0o755)
+        env.update({"PATH": f"{bin_dir}:{env['PATH']}"})
+
+        subprocess.run(["bash", str(httpx_step)], cwd=work, env=env, check=True)
+
+        assert (out / "live_urls.txt").read_text(encoding="utf-8").splitlines() == ["https://app.exodus.com"]
+        excluded = json.loads((out / "raw" / "excluded_live_urls.json").read_text(encoding="utf-8"))
+        assert excluded == [
+            {
+                "url": "https://support.exodus.com",
+                "host": "support.exodus.com",
+                "matched_exclusion": "support.exodus.com",
+            }
+        ]
+
+
 def test_collect_candidate_responses_honors_custom_out_dir() -> None:
     with tempfile.TemporaryDirectory() as td:
         work = pathlib.Path(td)
