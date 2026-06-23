@@ -390,7 +390,7 @@ def test_uploaded_artifact_sanitizer_redacts_sensitive_header_values() -> None:
                         "headers": {
                             "set-cookie": "sessionid=supersecretcookie; Path=/; HttpOnly",
                             "authorization": "Bearer rawBearerToken123456",
-                            "x-api-key": "raw-api-key-123456",
+                            "x-api-key": "redactme",
                         },
                     }
                 ]
@@ -405,7 +405,7 @@ def test_uploaded_artifact_sanitizer_redacts_sensitive_header_values() -> None:
         sanitized = (raw / "response_fingerprints.json").read_text(encoding="utf-8")
         assert "supersecretcookie" not in sanitized
         assert "rawBearerToken123456" not in sanitized
-        assert "raw-api-key-123456" not in sanitized
+        assert "redactme" not in sanitized
         assert "REDACTED" in sanitized
 
 
@@ -682,6 +682,54 @@ def test_reporting_applies_quoted_suppression_regex_rules() -> None:
         good = json.loads((work / "scan-output" / "good_findings.json").read_text(encoding="utf-8"))
         urls = [finding["url"] for finding in good["findings"]]
         assert urls == ["https://api.example.com/.env"]
+
+
+def test_reporting_skips_gitleaks_hits_from_generated_scan_output() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        work = pathlib.Path(td)
+        scripts_dir = work / "scripts"
+        scripts_dir.mkdir()
+        scripts = extract_run_scripts(scripts_dir)
+        report = find_script(scripts, "Reporting_-_create_good_findings")
+
+        raw = work / "scan-output" / "raw"
+        raw.mkdir(parents=True, exist_ok=True)
+        (raw / "gitleaks-dir.json").write_text(
+            json.dumps(
+                [
+                    {
+                        "RuleID": "generic-api-key",
+                        "Description": "Generated artifact self-hit",
+                        "File": "/home/runner/work/repo/repo/scan-output/reports/csp_headers.json",
+                        "StartLine": 15,
+                    },
+                    {
+                        "RuleID": "generic-api-key",
+                        "Description": "Source file lead",
+                        "File": "src/app.js",
+                        "StartLine": 7,
+                    },
+                ]
+            ),
+            encoding="utf-8",
+        )
+
+        env = os.environ.copy()
+        env.update(
+            {
+                "OUT_DIR": "scan-output",
+                "TARGET_SOURCE": "test",
+                "GITHUB_REPOSITORY": "local/test",
+                "GITHUB_RUN_ID": "1",
+            }
+        )
+        subprocess.run(["bash", str(report)], cwd=work, env=env, check=True)
+
+        good = json.loads((work / "scan-output" / "good_findings.json").read_text(encoding="utf-8"))
+        assert good["summary"]["by_tool"] == {"gitleaks": 1}
+        assert good["findings"][0]["file"] == "src/app.js:7"
+        assert good["findings"][0]["target"] == "src/app.js"
+        assert "csp_headers.json" not in json.dumps(good)
 
 
 def test_target_normalization_and_reporting_smoke() -> None:
