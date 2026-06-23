@@ -1,0 +1,16 @@
+# Suppressions are applied after scanner output is redacted and before
+# good_findings/proof packages are generated.
+#
+# Supported keys:
+# - host: exact hostname match
+# - path_regex: Python regex matched against URL path
+# - detector: tool name, for example ffuf, nuclei, gitleaks, trufflehog
+# - secret_hash: redacted/hashed secret identifier if a tool provides one
+# - action: suppress or lower
+# - reason: operator-facing explanation
+suppressions:
+  - host: status.exchange.exodus.io
+    path_regex: "^/(\\.env|\\.git/|config|wp-config)"
+    detector: ffuf
+    action: suppress
+    reason: "Confirmed Nuxt/Vercel SPA fallback body; identical to a random nonexistent path."

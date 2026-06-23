@@ -370,6 +370,45 @@ def test_uploaded_artifact_sanitizer_redacts_raw_url_query_values() -> None:
         assert summary["redacted_files"] >= 3
 
 
+def test_uploaded_artifact_sanitizer_redacts_sensitive_header_values() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        work = pathlib.Path(td)
+        scripts_dir = work / "scripts"
+        scripts_dir.mkdir()
+        scripts = extract_run_scripts(scripts_dir)
+        sanitizer = find_script(scripts, "Sanitize_uploaded_artifacts")
+
+        raw = work / "scan-output" / "raw"
+        reports = work / "scan-output" / "reports"
+        raw.mkdir(parents=True)
+        reports.mkdir(parents=True)
+        (raw / "response_fingerprints.json").write_text(
+            json.dumps(
+                [
+                    {
+                        "url": "https://app.example.test/config",
+                        "headers": {
+                            "set-cookie": "sessionid=supersecretcookie; Path=/; HttpOnly",
+                            "authorization": "Bearer rawBearerToken123456",
+                            "x-api-key": "raw-api-key-123456",
+                        },
+                    }
+                ]
+            ),
+            encoding="utf-8",
+        )
+
+        env = os.environ.copy()
+        env["OUT_DIR"] = "scan-output"
+        subprocess.run(["bash", str(sanitizer)], cwd=work, env=env, check=True)
+
+        sanitized = (raw / "response_fingerprints.json").read_text(encoding="utf-8")
+        assert "supersecretcookie" not in sanitized
+        assert "rawBearerToken123456" not in sanitized
+        assert "raw-api-key-123456" not in sanitized
+        assert "REDACTED" in sanitized
+
+
 def test_reporting_suppresses_uniform_ffuf_forbidden_fingerprints() -> None:
     with tempfile.TemporaryDirectory() as td:
         work = pathlib.Path(td)
@@ -413,6 +452,236 @@ def test_reporting_suppresses_uniform_ffuf_forbidden_fingerprints() -> None:
         good = json.loads((work / "scan-output" / "good_findings.json").read_text(encoding="utf-8"))
         assert good["summary"]["total_good_findings"] == 0
         assert "No high-quality findings" in (work / "scan-output" / "good_findings.txt").read_text(encoding="utf-8")
+
+
+def test_collect_candidate_responses_has_fingerprinting_and_followup_hooks() -> None:
+    text = workflow_text()
+    collect_step = text[text.index("Probing - collect small candidate responses for local secret scanners") :]
+    collect_step = collect_step[: collect_step.index("Secret scanning - Nuclei secrets and exposures templates")]
+    assert "response_fingerprints.json" in collect_step
+    assert "relationship-followups.txt" in collect_step
+    assert "__authorized_secret_scan_soft404_" in collect_step
+    assert "/.well-known/assetlinks.json" in collect_step
+    assert "/.well-known/apple-app-site-association" in collect_step
+
+
+def test_relationship_followup_rules_stay_small_and_non_destructive() -> None:
+    text = workflow_text()
+    collect_step = text[text.index("Probing - collect small candidate responses for local secret scanners") :]
+    collect_step = collect_step[: collect_step.index("Secret scanning - Nuclei secrets and exposures templates")]
+    report_step = text[text.index("Reporting - create good_findings.json and good_findings.txt") :]
+    report_step = report_step[: report_step.index("Reporting - add run summary")]
+
+    assert '"package.json": [".npmrc", "package-lock.json", "yarn.lock", "pnpm-lock.yaml", ".env", ".env.local", "webpack.config.js", "vite.config.js", "vite.config.ts", "next.config.js", "next.config.mjs"]' in collect_step
+    assert '"docker-compose.yml": [".env", "docker.env", "secrets/", "credentials/", "config/"]' in collect_step
+    assert '"firebase.json": [".firebaserc", "google-services.json", "GoogleService-Info.plist", "serviceAccountKey.json"]' in collect_step
+    assert 're.search(r"swagger|openapi", url, re.I)' in text
+    assert 'path_value.endswith("/.git/config")' in report_step
+    assert '"git_exposure"' in report_step
+    assert "git clone" not in collect_step
+    assert "git-dumper" not in collect_step
+    assert "git checkout" not in collect_step
+
+
+def test_secret_intelligence_step_mines_downloaded_content_and_headers() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        work = pathlib.Path(td)
+        scripts_dir = work / "scripts"
+        scripts_dir.mkdir()
+        scripts = extract_run_scripts(scripts_dir)
+        intel = find_script(scripts, "Secret_leak_intelligence")
+
+        out = work / "scan-output"
+        raw = out / "raw"
+        raw.mkdir(parents=True, exist_ok=True)
+        content = work / "web-content"
+        content.mkdir()
+        html_body = content / "app.html"
+        html_body.write_text(
+            "<html><body data-api-key='public-demo-key'><meta name='csrf-token' content='csrf-demo'>"
+            "<script>window.__CONFIG__={apiUrl:'https://api.example.com'};"
+            "window.__INITIAL_STATE__={}; window.env={};</script>"
+            "<script id='__NEXT_DATA__' type='application/json'>{\"runtimeConfig\":{\"firebaseConfig\":"
+            "{\"apiKey\":\"AIzaSyDemoSecretValue\",\"authDomain\":\"demo.firebaseapp.com\","
+            "\"projectId\":\"demo-project\",\"storageBucket\":\"demo.appspot.com\","
+            "\"databaseURL\":\"https://demo.firebaseio.com\"}}}</script></body></html>",
+            encoding="utf-8",
+        )
+        js_body = content / "app.js"
+        js_body.write_text(
+            "localStorage.setItem('access_token', token); "
+            "fetch('/api/private', {headers:{Authorization:'Bearer demo'}}); "
+            "axios.get('https://staging.example.com/v1'); document.cookie='x=y';",
+            encoding="utf-8",
+        )
+        assetlinks = content / "assetlinks.json"
+        assetlinks.write_text(
+            '[{"target":{"namespace":"android_app","package_name":"exodusmovement.exodus",'
+            '"sha256_cert_fingerprints":["AA:BB"]},"relation":["delegate_permission/common.handle_all_urls"]}]',
+            encoding="utf-8",
+        )
+        aasa = content / "apple-app-site-association"
+        aasa.write_text('{"applinks":{"details":[{"appIDs":["ABCDE12345.com.exodus.wallet"],"components":["/m/*"]}]}}', encoding="utf-8")
+        openapi = content / "openapi.json"
+        openapi.write_text('{"openapi":"3.0.0","paths":{"/v1/wallet":{"get":{}},"/v1/session":{"post":{}}}}', encoding="utf-8")
+
+        (raw / "collected_web_content.json").write_text(
+            json.dumps(
+                [
+                    {
+                        "url": "https://app.example.com/index.html",
+                        "status": 200,
+                        "path": str(html_body),
+                        "headers": {"content-security-policy": "default-src 'self'; connect-src https://api.example.com https://staging.example.com; report-uri https://reports.example.com/csp"},
+                    },
+                    {"url": "https://app.example.com/_nuxt/app.js", "status": 200, "path": str(js_body), "headers": {}},
+                    {"url": "https://app.example.com/.well-known/assetlinks.json", "status": 200, "path": str(assetlinks), "headers": {}},
+                    {"url": "https://app.example.com/.well-known/apple-app-site-association", "status": 200, "path": str(aasa), "headers": {}},
+                    {"url": "https://api.example.com/openapi.json", "status": 200, "path": str(openapi), "headers": {"content-type": "application/json"}},
+                ]
+            ),
+            encoding="utf-8",
+        )
+        (out / "domains.txt").write_text("example.com\n", encoding="utf-8")
+        (out / "scope_exclusions.txt").write_text("", encoding="utf-8")
+        (raw / "httpx.jsonl").write_text('{"url":"https://app.example.com","header":{"Content-Security-Policy":"connect-src https://api.example.com"}}\n', encoding="utf-8")
+        (raw / "nuclei-secrets-exposures.jsonl").write_text("", encoding="utf-8")
+
+        env = os.environ.copy()
+        env.update({"OUT_DIR": "scan-output", "WEB_CONTENT_DIR": str(content)})
+        subprocess.run(["bash", str(intel)], cwd=work, env=env, check=True)
+
+        assert "window.__CONFIG__" in (out / "reports" / "html_config_hits.txt").read_text(encoding="utf-8")
+        assert "exodusmovement.exodus" in (out / "mobile" / "deeplinks.txt").read_text(encoding="utf-8")
+        app_links = json.loads((out / "mobile" / "app_links.json").read_text(encoding="utf-8"))
+        assert app_links["android_packages"] == ["exodusmovement.exodus"]
+        firebase = json.loads((out / "cloud" / "firebase_configs.json").read_text(encoding="utf-8"))
+        assert firebase[0]["projectId"] == "demo-project"
+        assert firebase[0]["apiKey"].endswith("REDACTED")
+        assert "Authorization" in (out / "js_analysis" / "secret_sinks.txt").read_text(encoding="utf-8")
+        assert "/v1/wallet" in (out / "reports" / "api_endpoints.txt").read_text(encoding="utf-8")
+        assert "staging.example.com" in (out / "reports" / "cloud_hostnames.txt").read_text(encoding="utf-8")
+        assert "https://api.example.com" in (out / "reports" / "csp_candidate_targets.txt").read_text(encoding="utf-8")
+        csp = json.loads((out / "reports" / "csp_headers.json").read_text(encoding="utf-8"))
+        assert csp[0]["connect_src"] == ["https://api.example.com", "https://staging.example.com"]
+
+
+def test_reporting_suppresses_fingerprinted_soft404_and_builds_proof_packages() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        work = pathlib.Path(td)
+        scripts_dir = work / "scripts"
+        scripts_dir.mkdir()
+        scripts = extract_run_scripts(scripts_dir)
+        report = find_script(scripts, "Reporting_-_create_good_findings")
+
+        raw = work / "scan-output" / "raw"
+        ffuf = raw / "ffuf"
+        ffuf.mkdir(parents=True, exist_ok=True)
+        (ffuf / "status.json").write_text(
+            json.dumps(
+                {
+                    "results": [
+                        {"url": "https://status.exchange.exodus.io/.env", "status": 200, "length": 991, "words": 22, "lines": 6},
+                        {"url": "https://status.exchange.exodus.io/.git/config", "status": 200, "length": 991, "words": 22, "lines": 6},
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        (raw / "response_fingerprints.json").write_text(
+            json.dumps(
+                [
+                    {"url": "https://status.exchange.exodus.io/.env", "sha256": "same", "soft_404": True, "duplicate_count": 2},
+                    {"url": "https://status.exchange.exodus.io/.git/config", "sha256": "same", "soft_404": True, "duplicate_count": 2},
+                ]
+            ),
+            encoding="utf-8",
+        )
+        (raw / "nuclei-secrets-exposures.jsonl").write_text(
+            '{"template-id":"exposed-openapi","template-path":"/templates/http/exposures/swagger.yaml",'
+            '"info":{"name":"Public Swagger API - Detect","severity":"medium","tags":["exposure","swagger"]},'
+            '"host":"https://api.example.com/openapi.json","matched-at":"https://api.example.com/openapi.json",'
+            '"matcher-name":"swagger"}\n',
+            encoding="utf-8",
+        )
+
+        env = os.environ.copy()
+        env.update(
+            {
+                "OUT_DIR": "scan-output",
+                "TARGET_SOURCE": "test",
+                "GITHUB_REPOSITORY": "local/test",
+                "GITHUB_RUN_ID": "1",
+            }
+        )
+        subprocess.run(["bash", str(report)], cwd=work, env=env, check=True)
+
+        good = json.loads((work / "scan-output" / "good_findings.json").read_text(encoding="utf-8"))
+        assert good["summary"]["by_tool"] == {"nuclei": 1}
+        proof_dirs = list((work / "scan-output" / "reports" / "proof_packages").glob("*"))
+        assert len(proof_dirs) == 1
+        proof = proof_dirs[0]
+        assert (proof / "evidence.md").exists()
+        assert (proof / "redacted_context.txt").exists()
+        assert (proof / "headers.txt").exists()
+        assert (proof / "source_url.txt").read_text(encoding="utf-8").strip() == "https://api.example.com/openapi.json"
+
+
+def test_reporting_applies_quoted_suppression_regex_rules() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        work = pathlib.Path(td)
+        scripts_dir = work / "scripts"
+        scripts_dir.mkdir()
+        scripts = extract_run_scripts(scripts_dir)
+        report = find_script(scripts, "Reporting_-_create_good_findings")
+
+        config_dir = work / "config"
+        config_dir.mkdir()
+        (config_dir / "suppressions.yml").write_text(
+            "\n".join(
+                [
+                    "suppressions:",
+                    "  - host: status.exchange.exodus.io",
+                    '    path_regex: "^/(\\\\.env|\\\\.git/|config|wp-config)"',
+                    "    detector: ffuf",
+                    "    action: suppress",
+                    "    reason: quoted regex should behave like YAML",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        raw = work / "scan-output" / "raw"
+        ffuf = raw / "ffuf"
+        ffuf.mkdir(parents=True, exist_ok=True)
+        (ffuf / "suppressions.json").write_text(
+            json.dumps(
+                {
+                    "results": [
+                        {"url": "https://status.exchange.exodus.io/.env", "status": 200, "length": 991, "words": 22, "lines": 6},
+                        {"url": "https://status.exchange.exodus.io/.git/config", "status": 200, "length": 991, "words": 22, "lines": 6},
+                        {"url": "https://api.example.com/.env", "status": 200, "length": 128, "words": 8, "lines": 4},
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        env = os.environ.copy()
+        env.update(
+            {
+                "OUT_DIR": "scan-output",
+                "TARGET_SOURCE": "test",
+                "GITHUB_REPOSITORY": "local/test",
+                "GITHUB_RUN_ID": "1",
+            }
+        )
+        subprocess.run(["bash", str(report)], cwd=work, env=env, check=True)
+
+        good = json.loads((work / "scan-output" / "good_findings.json").read_text(encoding="utf-8"))
+        urls = [finding["url"] for finding in good["findings"]]
+        assert urls == ["https://api.example.com/.env"]
 
 
 def test_target_normalization_and_reporting_smoke() -> None:
@@ -724,6 +993,39 @@ def test_httpx_outputs_do_not_reintroduce_scope_exclusions() -> None:
         ]
 
 
+def test_workflow_runtime_is_capped_under_one_hour() -> None:
+    text = workflow_text()
+    assert "    timeout-minutes: 60\n" in text
+    assert 'NUCLEI_SCAN_TIMEOUT_SECONDS: "900"' in text
+    assert 'FFUF_MAX_LIVE_URLS: "100"' in text
+    assert 'MAX_RESPONSE_CANDIDATES: "120"' in text
+    assert 'RESPONSE_FETCH_TIMEOUT_SECONDS: "4"' in text
+
+    nuclei_step = text[text.index("Secret scanning - Nuclei secrets and exposures templates") :]
+    nuclei_step = nuclei_step[: nuclei_step.index("Secret scanning - TruffleHog verified secrets")]
+    assert "timeout-minutes: 18" in nuclei_step
+    assert "timeout \"${NUCLEI_SCAN_TIMEOUT_SECONDS}s\" nuclei" in nuclei_step
+
+    ffuf_step = text[text.index("Probing - discover sensitive files with ffuf") :]
+    ffuf_step = ffuf_step[: ffuf_step.index("Probing - collect small candidate responses")]
+    assert "timeout-minutes: 12" in ffuf_step
+    assert "FFUF_MAX_LIVE_URLS" in ffuf_step
+    assert "raw/ffuf-input.txt" in ffuf_step
+
+    collect_step = text[text.index("Probing - collect small candidate responses for local secret scanners") :]
+    collect_step = collect_step[: collect_step.index("Secret scanning - Nuclei secrets and exposures templates")]
+    assert "timeout-minutes: 12" in collect_step
+    assert "max_mobile_origins" in collect_step
+    assert "max_response_candidates" in collect_step
+    assert "fetch_timeout" in collect_step
+    assert "response-collection-meta.json" in collect_step
+    assert "FFUF_MAX_LIVE_URLS" in collect_step
+
+    intelligence_step = text[text.index("Secret leak intelligence - mine downloaded content") :]
+    intelligence_step = intelligence_step[: intelligence_step.index("Secret scanning - Nuclei secrets and exposures templates")]
+    assert "timeout-minutes: 5" in intelligence_step
+
+
 def test_nuclei_step_uses_bounded_input_and_timeout() -> None:
     text = workflow_text()
     nuclei_step = text[text.index("Secret scanning - Nuclei secrets and exposures templates") :]
@@ -795,6 +1097,128 @@ def test_nuclei_step_limits_live_url_input() -> None:
         assert (raw / "nuclei-command-input.txt").read_text(encoding="utf-8").strip() == "scan-output/raw/nuclei-input.txt"
 
 
+def test_android_deeplink_recon_module_runs_with_fake_adb_and_serial() -> None:
+    text = workflow_text()
+    assert "android_deeplinks:" in text
+    assert "run_android_deeplink_recon()" in text
+
+    with tempfile.TemporaryDirectory() as td:
+        work = pathlib.Path(td)
+        scripts_dir = work / "scripts"
+        scripts_dir.mkdir()
+        scripts = extract_run_scripts(scripts_dir)
+        android_step = find_script(scripts, "Android_deep-link_recon")
+
+        deeplink_file = work / "deeplinks-custom.txt"
+        deeplink_file.write_text("exodus://test?label=a&message=b\n", encoding="utf-8")
+
+        bin_dir = work / "bin"
+        bin_dir.mkdir()
+        calls = work / "adb-calls.txt"
+        fake_adb = bin_dir / "adb"
+        fake_adb.write_text(
+            "#!/usr/bin/env bash\n"
+            f"printf '%s\\n' \"$*\" >> {calls}\n"
+            "if [[ \"${1:-}\" == '-s' ]]; then shift 2; fi\n"
+            "case \"${1:-} ${2:-}\" in\n"
+            "  'devices '*) printf 'List of devices attached\\nFAKE123\\tdevice\\n' ;;\n"
+            "  'shell dumpsys') cat <<'EOF'\n"
+            "Scheme: exodus\n"
+            "Authority: www.exodus.com\n"
+            "Path: /m/test\n"
+            "AutoVerify=true\n"
+            "android.intent.action.VIEW\n"
+            "BROWSABLE\n"
+            "DEFAULT\n"
+            "EOF\n"
+            "    ;;\n"
+            "  'logcat -c') exit 0 ;;\n"
+            "  'logcat -d') printf 'AndroidRuntime crash\\nbearer test-token\\nwalletconnect wc: symKey\\n' ;;\n"
+            "  'exec-out screencap') printf 'PNGDATA' ;;\n"
+            "  *) exit 0 ;;\n"
+            "esac\n",
+            encoding="utf-8",
+        )
+        fake_adb.chmod(0o755)
+
+        env = os.environ.copy()
+        env.update(
+            {
+                "OUT_DIR": "scan-output",
+                "ANDROID_DEEPLINKS": "true",
+                "ANDROID_PACKAGE": "exodusmovement.exodus",
+                "ANDROID_DEEPLINK_FILE": str(deeplink_file),
+                "ADB_SERIAL": "FAKE123",
+                "ANDROID_DEEPLINK_SLEEP": "0",
+                "PATH": f"{bin_dir}:{env['PATH']}",
+            }
+        )
+        subprocess.run(["bash", str(android_step)], cwd=work, env=env, check=True)
+
+        out = work / "scan-output" / "android-deeplink-recon"
+        assert (out / "adb_devices.txt").exists()
+        assert "Scheme: exodus" in (out / "deeplink_indicators.txt").read_text(encoding="utf-8")
+        assert (out / "screenshots" / "001.png").exists()
+        assert "bearer test-token" in (out / "logs" / "001-logcat-filtered.txt").read_text(encoding="utf-8")
+        assert "links tested: 1" in (out / "summary.txt").read_text(encoding="utf-8")
+
+        raw_finding = work / "scan-output" / "raw" / "android-deeplink-findings.jsonl"
+        records = [json.loads(line) for line in raw_finding.read_text(encoding="utf-8").splitlines()]
+        assert records[0]["package"] == "exodusmovement.exodus"
+        assert records[0]["deeplink"] == "exodus://test?label=REDACTED&message=REDACTED"
+        assert records[0]["possible_secret_hit_count"] == 2
+        assert "-s FAKE123 shell am start -a android.intent.action.VIEW -d exodus://test?label=a&message=b exodusmovement.exodus" in calls.read_text(
+            encoding="utf-8"
+        )
+
+
+def test_reporting_promotes_android_deeplink_indicators_without_raw_log_values() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        work = pathlib.Path(td)
+        scripts_dir = work / "scripts"
+        scripts_dir.mkdir()
+        scripts = extract_run_scripts(scripts_dir)
+        report = find_script(scripts, "Reporting_-_create_good_findings")
+
+        raw = work / "scan-output" / "raw"
+        raw.mkdir(parents=True, exist_ok=True)
+        (raw / "android-deeplink-findings.jsonl").write_text(
+            json.dumps(
+                {
+                    "package": "exodusmovement.exodus",
+                    "deeplink": "exodus://test?token=REDACTED",
+                    "deeplink_index": 1,
+                    "hit_count": 3,
+                    "crash_hit_count": 1,
+                    "possible_secret_hit_count": 2,
+                    "filtered_log": "scan-output/android-deeplink-recon/logs/001-logcat-filtered.txt",
+                    "screenshot": "scan-output/android-deeplink-recon/screenshots/001.png",
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        env = os.environ.copy()
+        env.update(
+            {
+                "OUT_DIR": "scan-output",
+                "TARGET_SOURCE": "test",
+                "GITHUB_REPOSITORY": "local/test",
+                "GITHUB_RUN_ID": "1",
+            }
+        )
+        subprocess.run(["bash", str(report)], cwd=work, env=env, check=True)
+
+        good = json.loads((work / "scan-output" / "good_findings.json").read_text(encoding="utf-8"))
+        assert good["summary"]["by_tool"]["android-deeplink-recon"] == 1
+        finding = good["findings"][0]
+        assert finding["type"] == "mobile_deeplink_log_indicator"
+        assert finding["severity"] == "high"
+        assert "hits=3" in finding["evidence"]
+        assert "test-token" not in json.dumps(good)
+
+
 def test_collect_candidate_responses_honors_custom_out_dir() -> None:
     with tempfile.TemporaryDirectory() as td:
         work = pathlib.Path(td)
@@ -814,4 +1238,7 @@ def test_collect_candidate_responses_honors_custom_out_dir() -> None:
         subprocess.run(["bash", str(collect)], cwd=work, env=env, check=True)
 
         assert (out / "raw" / "collected_web_content.json").exists()
+        meta = json.loads((out / "raw" / "response-collection-meta.json").read_text(encoding="utf-8"))
+        assert meta["max_response_candidates"] == 120
+        assert meta["fetch_timeout_seconds"] == 4.0
         assert not (work / "scan-output" / "raw" / "collected_web_content.json").exists()
