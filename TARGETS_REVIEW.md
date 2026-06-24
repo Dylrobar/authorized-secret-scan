@@ -1,72 +1,83 @@
 # Target List Review
 
-Generated from `C:\Users\Demon\Downloads\scopes_for_exodus_at_2026-06-23_01_49_38_UTC.csv`.
+Generated from the user-provided Syfe program scope pasted on 2026-06-24.
 
 ## Summary
 
-- CSV scope rows reviewed: 23
-- Active workflow targets in `targets.txt`: 5
-- Scope denylist entries in `targets_excluded.txt`: 9
-- Eligible non-domain/app assets left for manual workflows: 6
-- Path-scoped eligible URL left for manual review: 1
+- Active workflow targets in `targets.txt`: 7
+- Scope denylist entries in `targets_excluded.txt`: 0 explicit host exclusions provided
+- Mobile/app assets left for separate workflows: 2
+- Supporting APK left for manual mobile/dynamic testing: 1
+- Production signup path left for manual browser testing: 1
 
-## Active Web Targets
+## Active Web/API Targets
 
 ```text
-exodus.io
-a.exodus.io
-exodus.com
-wallet.passkeys.foundation
-my.passkeys.network
+www.syfe.com
+uat-bugbounty.nonprod.syfe.com
+mark8.syfe.com
+api.syfe.com
+api-uat-bugbounty.nonprod.syfe.com
+alfred.syfe.com
+alfred-uat-31.nonprod.syfe.com
 ```
 
 ## Important Scope Controls
 
-`targets_excluded.txt` is intentionally checked by the workflow after passive discovery and before httpx probing. Keep it with `targets.txt` so broad wildcards like `*.exodus.com` and `*.a.exodus.io` do not drift into explicit out-of-scope hosts.
+This is a Syfe-only replacement target set. Prior Exodus, Agoda, and Passkeys targets were removed from `targets.txt` because the user explicitly said to forget the old target.
 
-The `www.exodus.com` host is conservatively denylisted because the CSV excludes `http://www.exodus.com/contact-support` and `www.exodus.com/job-application/*`, while this workflow scans host roots and generated paths rather than honoring path-only exclusions.
+Do not add `*.syfe.com`, `*.nonprod.syfe.com`, `syfe.com`, or other Syfe hosts unless the program explicitly authorizes wildcard testing. The pasted scope lists exact domains.
 
-The CSV also excludes `http://exodus.com/keybase.txt`; do not add that path to any custom wordlist or manual probe set.
-
-## Excluded Host Patterns
+Production testing on `www.syfe.com` should use only the program-approved self-signup flow:
 
 ```text
-support.exodus.com
-get.exodus.*
-support-helpers.a.exodus.io
-www.exodus.com
-slack-invite.exodus.com
-*.atp-exodus.com
-exodus.atlassian.net
-exodusstore.blob.core.windows.net
-safeguard.a.exodus.io
+https://www.syfe.com/create-account?utm_source=bug_bounty&medium=bug_bounty
 ```
+
+Use only the required `@wearehackerone.com` address for production account testing. Do not test with real customer accounts or credentials.
+
+UAT/non-production credentials are only valid for the matching non-production environment:
+
+```text
+uat-bugbounty.nonprod.syfe.com
+api-uat-bugbounty.nonprod.syfe.com
+alfred-uat-31.nonprod.syfe.com
+```
+
+Findings on UAT should be checked for production applicability before submission, per the pasted program note.
+
+Trading, payment, KYC, order, or portfolio actions should stay low-impact and should only use program-provided test credentials or the approved researcher account. Do not place real trades, transfer real funds, or modify other users' data.
 
 ## Manual/Separate Review Items
 
-These are eligible in the program CSV, but they are not domain targets for this web secret-exposure workflow:
+These are eligible assets in the pasted scope, but they are not web/domain targets for this workflow:
 
 ```text
-exodus-movement.exodus
-Exodus Desktop Wallet
-https://apps.apple.com/us/app/exodus-crypto-bitcoin-wallet/id1414384820
-https://play.google.com/store/apps/details?id=exodusmovement.exodus&hl=en_IN
-https://play.google.com/store/apps/details?id=com.exodus.grateful
-https://apps.apple.com/us/app/grateful-by-exodus/id6754093889
+https://apps.apple.com/sg/app/syfe-stay-invested/id1497156434
+com.syfe
+APK for dynamic testing against alfred-uat-31.nonprod.syfe.com
 ```
 
-Path-specific eligible item kept out of `targets.txt`:
-
-```text
-https://passkeys.foundation/playground
-```
+The APK note is narrow: use it only to support dynamic testing against `alfred-uat-31.nonprod.syfe.com`. Static-analysis findings such as exported components, manifest issues, insecure storage, root detection bypasses, SSL pinning issues, and hardcoded secrets need validation against the latest production build before reporting.
 
 ## Recommended First Run
 
-For a cautious first run, scan one known-authorized target manually:
+Start with UAT and API surfaces first, preserving file order and avoiding production account workflows:
 
 ```bash
-gh workflow run secret-scan.yml -f target_domain=exodus.io
+gh workflow run secret-scan.yml -f target_domain='api-uat-bugbounty.nonprod.syfe.com,uat-bugbounty.nonprod.syfe.com,alfred-uat-31.nonprod.syfe.com' -f target_order=file -f batch_size=3
 ```
 
-After the target and denylist files are reviewed, run the workflow without `target_domain` to use `targets.txt`.
+After reviewing the generated scope files and artifacts, run the full Syfe target list:
+
+```bash
+gh workflow run secret-scan.yml -f target_order=file -f batch_size=0
+```
+
+Useful artifact checks after a run:
+
+```bash
+gh run download <run_id> --repo Dylrobar/authorized-secret-scan --dir downloaded-scan-<run_id>
+jq . downloaded-scan-<run_id>/scan-output/reports/good_findings.json
+sed -n '1,220p' downloaded-scan-<run_id>/scan-output/reports/good_findings.txt
+```

@@ -1,5 +1,7 @@
-exodus.io
-a.exodus.io
-exodus.com
-wallet.passkeys.foundation
-my.passkeys.network
+www.syfe.com
+uat-bugbounty.nonprod.syfe.com
+mark8.syfe.com
+api.syfe.com
+api-uat-bugbounty.nonprod.syfe.com
+alfred.syfe.com
+alfred-uat-31.nonprod.syfe.com

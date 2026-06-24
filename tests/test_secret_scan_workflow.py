@@ -851,6 +851,99 @@ def test_secret_intelligence_demotes_repeated_fallback_config_markers() -> None:
         assert "client_config_marker" in noise
 
 
+def test_workflow_has_passive_darkweb_intelligence_inputs_without_tor_crawling() -> None:
+    text = workflow_text()
+    assert "darkweb_recon" in text
+    assert "darkweb_source_file" in text
+    assert "darkweb_terms" in text
+    assert "Intelligence - passive dark web source ingestion" in text
+    assert "DARKWEB_SOURCE_FILE" in text
+    assert "darkweb_mentions.tsv" in text
+    assert "darkweb_lead_summary.json" in text
+
+    darkweb_step = text[text.index("Intelligence - passive dark web source ingestion") :]
+    darkweb_step = darkweb_step[: darkweb_step.index("Secret scanning - Nuclei secrets and exposures templates")]
+    blocked_live_crawlers = ["apt-get install tor", "torsocks", "proxychains", "torify", "socks5h://"]
+    for marker in blocked_live_crawlers:
+        assert marker not in darkweb_step
+
+
+def test_passive_darkweb_intelligence_ingests_local_source_and_sanitizes() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        work = pathlib.Path(td)
+        scripts_dir = work / "scripts"
+        scripts_dir.mkdir()
+        scripts = extract_run_scripts(scripts_dir)
+        darkweb = find_script(scripts, "passive_dark_web_source_ingestion")
+
+        out = work / "scan-output"
+        reports = out / "reports"
+        raw = out / "raw"
+        reports.mkdir(parents=True)
+        raw.mkdir(parents=True)
+        (out / "domains.txt").write_text("syfe.com\napi.syfe.com\n", encoding="utf-8")
+        (out / "scope_exclusions.txt").write_text("", encoding="utf-8")
+        (reports / "top_real_bug_leads.tsv").write_text(
+            "score\tcategory\turl\tlead\twhy\tmanual_check\n"
+            "76\tjs_route\thttps://api.syfe.com/app.js\t/api/admin\tExisting lead\tReview auth\n",
+            encoding="utf-8",
+        )
+        source = work / "darkweb-export.jsonl"
+        source.write_text(
+            "\n".join(
+                [
+                    json.dumps(
+                        {
+                            "source": "lawful-provider-export",
+                            "text": (
+                                "Syfe.com admin panel credential combo for alice@syfe.com "
+                                "password=SuperSecret123 session=CookieValue123"
+                            ),
+                            "url": "https://provider.example/report?token=rawtoken",
+                        }
+                    ),
+                    json.dumps({"source": "lawful-provider-export", "text": "random unrelated line"}),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        env = os.environ.copy()
+        env.update(
+            {
+                "OUT_DIR": "scan-output",
+                "DARKWEB_RECON": "true",
+                "DARKWEB_SOURCE_FILE": "darkweb-export.jsonl",
+                "DARKWEB_TERMS": "Syfe,syfe.com",
+                "TOP_LEADS_MAX": "75",
+            }
+        )
+        subprocess.run(["bash", str(darkweb)], cwd=work, env=env, check=True)
+
+        mentions = (reports / "darkweb_mentions.tsv").read_text(encoding="utf-8")
+        assert mentions.splitlines()[0] == "score\tcategory\tsource\tterm\tindicator\tcontext_sha256_12\tredacted_context\tmanual_check"
+        assert "darkweb_credential_context" in mentions
+        assert "syfe.com" in mentions
+        assert "alice@syfe.com" not in mentions
+        assert "SuperSecret123" not in mentions
+        assert "CookieValue123" not in mentions
+        assert "rawtoken" not in mentions
+        assert "email_sha256_12:" in mentions
+        assert "password=REDACTED" in mentions
+        assert "session=REDACTED" in mentions
+
+        top_leads = (reports / "top_real_bug_leads.tsv").read_text(encoding="utf-8")
+        assert "js_route" in top_leads
+        assert "darkweb_credential_context" in top_leads
+        assert "SuperSecret123" not in top_leads
+        summary = json.loads((reports / "darkweb_lead_summary.json").read_text(encoding="utf-8"))
+        assert summary["enabled"] is True
+        assert summary["records_scanned"] == 2
+        assert summary["mentions"] >= 1
+        assert summary["source_file"] == "darkweb-export.jsonl"
+
+
 def test_api_intelligence_scores_nuclei_discovered_swagger_paths() -> None:
     with tempfile.TemporaryDirectory() as td:
         work = pathlib.Path(td)

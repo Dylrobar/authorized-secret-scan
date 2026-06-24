@@ -98,7 +98,7 @@ python3 -m pytest tests/test_secret_scan_workflow.py -q
 Expected test result:
 
 ```text
-22 passed
+42 passed
 ```
 
 ## 4. GitHub Actions Usage
@@ -136,6 +136,39 @@ Multiple manual targets can be comma-separated or semicolon-separated:
 ```bash
 gh workflow run secret-scan.yml -f target_domain='example.com,api.example.org,https://app.example.net'
 ```
+
+### Optional Passive Dark Web / Source Intelligence
+
+This workflow does not crawl Tor, marketplaces, credential shops, or illegal sources. The safe mode is ingestion-only: provide a repo-local export from a lawful intelligence provider, manual search, or approved OSINT source, and the workflow will scan it for scoped brand/domain mentions.
+
+Create a local source file:
+
+```bash
+mkdir -p intel
+cat > intel/darkweb-export.jsonl <<'EOF'
+{"source":"lawful-provider-export","text":"example.com mention from approved source"}
+EOF
+git add intel/darkweb-export.jsonl
+git commit -m "Add approved intelligence export"
+git push
+```
+
+Run with passive ingestion enabled:
+
+```bash
+gh workflow run secret-scan.yml \
+  -f target_domain='example.com,api.example.org' \
+  -f darkweb_recon=true \
+  -f darkweb_source_file='intel/darkweb-export.jsonl' \
+  -f darkweb_terms='Example,example.com'
+```
+
+Notes:
+
+- `darkweb_source_file` must be a relative file path inside this repository.
+- `darkweb_terms` is optional; if omitted, the workflow uses scoped domains and root labels from `targets.txt` or `target_domain`.
+- Reports redact emails, passwords, cookies, bearer values, token-like key/value pairs, and URL query values.
+- Treat matches as leads only. Do not buy, trade, use, or validate leaked credentials. Prove impact only through owned or program-provided accounts.
 
 GitHub web UI:
 
@@ -213,6 +246,8 @@ Most important files:
 - `scan-output/reports/noise_or_context_leads.tsv` - demoted context leads, including repeated fallback-shaped client config markers that are useful background but not strong top leads.
 - `scan-output/reports/openapi_endpoint_leads.tsv` - scored endpoints parsed from public Swagger/OpenAPI docs, including specs resolved from Swagger UI/Redoc pages found by Nuclei or crawling.
 - `scan-output/reports/openapi_lead_summary.json` - count summary for OpenAPI document resolution, parsing, and endpoint scoring.
+- `scan-output/reports/darkweb_mentions.tsv` - redacted, scored mentions from the optional passive dark-web/source export ingestion stage.
+- `scan-output/reports/darkweb_lead_summary.json` - count summary for optional passive intelligence ingestion.
 - `scan-output/reports/route_candidates.txt` - route/API paths extracted from JavaScript, OpenAPI, and crawler output.
 - `scan-output/reports/sourcemap_references.txt` - JavaScript sourcemap references for manual review.
 - `scan-output/reports/cloud_asset_references.txt` - cloud storage/CDN URLs found in downloaded content.
@@ -247,9 +282,11 @@ jq '.counts' scan-output/reports/run_manifest.json
 jq '.rate_limits' scan-output/reports/run_manifest.json
 jq . scan-output/reports/bug_lead_summary.json
 jq . scan-output/reports/openapi_lead_summary.json
+jq . scan-output/reports/darkweb_lead_summary.json 2>/dev/null || true
 column -t -s $'\t' scan-output/reports/top_real_bug_leads.tsv | sed -n '1,40p'
 column -t -s $'\t' scan-output/reports/noise_or_context_leads.tsv | sed -n '1,40p'
 column -t -s $'\t' scan-output/reports/openapi_endpoint_leads.tsv | sed -n '1,80p'
+column -t -s $'\t' scan-output/reports/darkweb_mentions.tsv 2>/dev/null | sed -n '1,80p' || true
 ```
 
 Review skipped or invalid targets:
