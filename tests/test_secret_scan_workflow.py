@@ -221,6 +221,62 @@ def test_httpx_step_skips_non_projectdiscovery_httpx_binary() -> None:
         assert (out / "live_urls.txt").read_text(encoding="utf-8") == ""
 
 
+def test_nuclei_step_includes_intelligence_targets_in_input_selection() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        work = pathlib.Path(td)
+        scripts_dir = work / "scripts"
+        scripts_dir.mkdir()
+        scripts = extract_run_scripts(scripts_dir)
+        nuclei_step = find_script(scripts, "Nuclei_secrets_and_exposures_templates")
+
+        out = work / "scan-output"
+        raw = out / "raw"
+        logs = out / "logs"
+        raw.mkdir(parents=True)
+        logs.mkdir(parents=True)
+        (out / "live_urls.txt").write_text("https://app.example.com\nhttps://api.example.com\n", encoding="utf-8")
+        (raw / "intel_candidate_targets.txt").write_text(
+            "https://api.example.com\nadmin.example.com\nnot a target\n",
+            encoding="utf-8",
+        )
+
+        home = work / "home"
+        (home / "nuclei-templates" / "http" / "exposures").mkdir(parents=True)
+        (home / "nuclei-templates" / "http" / "secrets").mkdir(parents=True)
+
+        bin_dir = work / "bin"
+        bin_dir.mkdir()
+        fake_nuclei = bin_dir / "nuclei"
+        fake_nuclei.write_text(
+            "#!/usr/bin/env bash\n"
+            "if [[ \"$*\" == *\"-update-templates\"* ]]; then exit 0; fi\n"
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        fake_nuclei.chmod(0o755)
+
+        env = os.environ.copy()
+        env.update(
+            {
+                "OUT_DIR": "scan-output",
+                "HOME": str(home),
+                "NUCLEI_MAX_TARGETS": "2",
+                "NUCLEI_RATE_LIMIT": "25",
+                "NUCLEI_SCAN_TIMEOUT_SECONDS": "30",
+                "PATH": f"{bin_dir}:{env['PATH']}",
+            }
+        )
+        subprocess.run(["bash", str(nuclei_step)], cwd=work, env=env, check=True)
+
+        selected = (raw / "nuclei-input.txt").read_text(encoding="utf-8").splitlines()
+        assert selected == ["https://api.example.com", "admin.example.com"]
+        meta = json.loads((raw / "nuclei-input-meta.json").read_text(encoding="utf-8"))
+        assert meta["live_urls_total"] == 2
+        assert meta["intel_targets_total"] == 2
+        assert meta["nuclei_targets_before_cap"] == 3
+        assert meta["nuclei_targets_selected"] == 2
+
+
 def test_good_findings_sanitizes_query_values_and_writes_reports_copy() -> None:
     with tempfile.TemporaryDirectory() as td:
         work = pathlib.Path(td)
