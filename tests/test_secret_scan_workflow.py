@@ -12,6 +12,7 @@ import json
 import os
 import pathlib
 import re
+import shutil
 import subprocess
 import tempfile
 
@@ -46,6 +47,10 @@ puts count
         capture_output=True,
         check=True,
     )
+    workflow_lib_src = ROOT / "workflow_lib"
+    workflow_lib_dst = tmpdir.parent / "workflow_lib"
+    if workflow_lib_src.exists() and not workflow_lib_dst.exists():
+        shutil.copytree(workflow_lib_src, workflow_lib_dst)
     assert int(result.stdout.strip()) >= 10
     return sorted(tmpdir.glob("*.sh"))
 
@@ -79,9 +84,9 @@ def test_scanner_outputs_are_redacted_before_artifact_upload() -> None:
 
 def test_tool_install_commands_match_current_upstream_install_paths() -> None:
     text = workflow_text()
-    assert "raw.githubusercontent.com/trufflesecurity/trufflehog/main/scripts/install.sh" in text
-    assert 'install_go_tool "gitleaks" "github.com/zricethezav/gitleaks/v8"' in text
-    assert 'install_go_tool "trufflehog" "github.com/trufflesecurity/trufflehog/v3"' not in text
+    assert "raw.githubusercontent.com/trufflesecurity/trufflehog/main/scripts/install.sh" not in text
+    assert 'install_go_tool "gitleaks" "github.com/zricethezav/gitleaks/v8" "${GITLEAKS_VERSION}"' in text
+    assert 'install_go_tool "trufflehog" "github.com/trufflesecurity/trufflehog/v3" "${TRUFFLEHOG_VERSION}"' in text
     assert "github.com/gitleaks/gitleaks/v8" not in text
 
 
@@ -662,6 +667,9 @@ def test_reporting_applies_quoted_suppression_regex_rules() -> None:
                     "    detector: ffuf",
                     "    action: suppress",
                     "    reason: quoted regex should behave like YAML",
+                    "    owner: security-ops",
+                    "    reviewed_on: 2026-06-28",
+                    "    expires_on: 2026-12-31",
                 ]
             )
             + "\n",
@@ -1306,3 +1314,129 @@ def test_collect_candidate_responses_honors_custom_out_dir() -> None:
         assert meta["max_response_candidates"] == 120
         assert meta["fetch_timeout_seconds"] == 4.0
         assert not (work / "scan-output" / "raw" / "collected_web_content.json").exists()
+
+
+def test_manual_target_input_must_match_authorized_allowlist() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        work = pathlib.Path(td)
+        scripts_dir = work / "scripts"
+        scripts_dir.mkdir()
+        scripts = extract_run_scripts(scripts_dir)
+        prepare = find_script(scripts, "Prepare_authorized_target_list")
+
+        (work / "targets.txt").write_text("exodus.com\n", encoding="utf-8")
+        env = os.environ.copy()
+        env.update(
+            {
+                "OUT_DIR": "scan-output",
+                "MANUAL_TARGET": "evil.example.com",
+                "TARGET_ALLOWLIST_FILE_INPUT": "targets.txt",
+                "GITHUB_OUTPUT": str(work / "github-output"),
+            }
+        )
+        result = subprocess.run(["bash", str(prepare)], cwd=work, env=env, text=True, capture_output=True)
+        assert result.returncode != 0
+        rejected = json.loads((work / "scan-output" / "raw" / "rejected_manual_targets.json").read_text(encoding="utf-8"))
+        assert rejected[0]["host"] == "evil.example.com"
+
+
+def test_reporting_requires_suppression_governance_metadata() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        work = pathlib.Path(td)
+        scripts_dir = work / "scripts"
+        scripts_dir.mkdir()
+        scripts = extract_run_scripts(scripts_dir)
+        report = find_script(scripts, "Reporting_-_create_good_findings")
+
+        config_dir = work / "config"
+        config_dir.mkdir()
+        (config_dir / "suppressions.yml").write_text(
+            "\n".join(
+                [
+                    "suppressions:",
+                    "  - host: status.exchange.exodus.io",
+                    '    path_regex: "^/(\\\\.env|\\\\.git/|config|wp-config)"',
+                    "    detector: ffuf",
+                    "    action: suppress",
+                    "    reason: missing governance metadata",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        raw = work / "scan-output" / "raw"
+        ffuf = raw / "ffuf"
+        ffuf.mkdir(parents=True, exist_ok=True)
+        (ffuf / "suppressions.json").write_text(
+            json.dumps({"results": [{"url": "https://status.exchange.exodus.io/.env", "status": 200, "length": 991}]}),
+            encoding="utf-8",
+        )
+
+        env = os.environ.copy()
+        env.update(
+            {
+                "OUT_DIR": "scan-output",
+                "TARGET_SOURCE": "test",
+                "GITHUB_REPOSITORY": "local/test",
+                "GITHUB_RUN_ID": "1",
+            }
+        )
+        subprocess.run(["bash", str(report)], cwd=work, env=env, check=True)
+
+        good = json.loads((work / "scan-output" / "good_findings.json").read_text(encoding="utf-8"))
+        assert good["summary"]["total_good_findings"] == 1
+        governance = json.loads((work / "scan-output" / "reports" / "suppression_governance.json").read_text(encoding="utf-8"))
+        assert governance["invalid_or_expired_rule_count"] == 1
+
+
+def test_run_manifest_includes_stage_timings_and_count_deltas() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        work = pathlib.Path(td)
+        scripts_dir = work / "scripts"
+        scripts_dir.mkdir()
+        scripts = extract_run_scripts(scripts_dir)
+        report = find_script(scripts, "Reporting_-_create_good_findings")
+
+        out = work / "scan-output"
+        raw = out / "raw"
+        reports = out / "reports"
+        raw.mkdir(parents=True, exist_ok=True)
+        reports.mkdir(parents=True, exist_ok=True)
+        (out / "domains.txt").write_text("example.com\n", encoding="utf-8")
+        (out / "all_hosts.txt").write_text("example.com\napi.example.com\n", encoding="utf-8")
+        (out / "live_urls.txt").write_text("https://example.com\n", encoding="utf-8")
+        (raw / "nuclei-secrets-exposures.jsonl").write_text("", encoding="utf-8")
+        (raw / "stage_timings.jsonl").write_text(
+            '{"stage":"subfinder","status":"success","started_at":"2026-06-28T00:00:00Z","finished_at":"2026-06-28T00:00:01Z","duration_seconds":1}\n',
+            encoding="utf-8",
+        )
+
+        env = os.environ.copy()
+        env.update(
+            {
+                "OUT_DIR": "scan-output",
+                "TARGET_SOURCE": "test",
+                "GITHUB_REPOSITORY": "local/test",
+                "GITHUB_RUN_ID": "1",
+            }
+        )
+        subprocess.run(["bash", str(report)], cwd=work, env=env, check=True)
+
+        manifest = json.loads((reports / "run_manifest.json").read_text(encoding="utf-8"))
+        assert manifest["target_count_deltas"]["subdomains_discovered_delta"] == 1
+        assert manifest["target_count_deltas"]["live_urls_delta"] == -1
+        assert manifest["stage_timings"][0]["stage"] == "subfinder"
+
+
+def test_workflow_has_scan_health_gate_and_shared_sanitization_module() -> None:
+    text = workflow_text()
+    assert "Reporting - scan health gate" in text
+    assert "workflow_lib.sanitization" in text
+
+
+def test_pr_ci_workflow_runs_regression_tests() -> None:
+    ci_workflow = ROOT / ".github" / "workflows" / "workflow-regression-ci.yml"
+    text = ci_workflow.read_text(encoding="utf-8")
+    assert "pull_request:" in text
+    assert "python3 -m pytest tests/test_secret_scan_workflow.py -q" in text

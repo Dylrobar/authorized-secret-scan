@@ -1,0 +1,33 @@
+name: Workflow Regression CI
+
+"on":
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  workflow-regression:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+
+      - name: Install test dependencies
+        run: |
+          set -Eeuo pipefail
+          python3 -m pip install --upgrade pip
+          python3 -m pip install pytest pyyaml
+
+      - name: Run workflow regression tests
+        run: |
+          set -Eeuo pipefail
+          python3 -m pytest tests/test_secret_scan_workflow.py -q
