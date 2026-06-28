@@ -101,6 +101,14 @@ def test_workflow_uses_cache_for_go_tools_and_nuclei_templates() -> None:
     assert "path: ~/nuclei-templates" in text
 
 
+def test_workflow_streams_large_file_inputs_in_embedded_python() -> None:
+    text = workflow_text()
+    assert '(raw / "httpx.jsonl").read_text(encoding="utf-8", errors="ignore").splitlines()' not in text
+    assert 'live_urls_path.read_text(encoding="utf-8", errors="ignore").splitlines()' not in text
+    assert 'path.read_text(encoding="utf-8", errors="ignore").splitlines()' not in text
+    assert '.open("r", encoding="utf-8", errors="ignore")' in text
+
+
 def test_run_blocks_and_embedded_python_parse() -> None:
     with tempfile.TemporaryDirectory() as td:
         scripts = extract_run_scripts(pathlib.Path(td))
