@@ -91,6 +91,16 @@ def test_httpx_uses_supported_rate_limit_flag() -> None:
     assert '-rate "${HTTPX_RATE_LIMIT}"' not in text
 
 
+def test_workflow_uses_cache_for_go_tools_and_nuclei_templates() -> None:
+    text = workflow_text()
+    assert "name: Cache Go tool artifacts" in text
+    assert "name: Cache Nuclei templates" in text
+    assert "uses: actions/cache@v4" in text
+    assert "~/go/pkg/mod" in text
+    assert "~/go/bin" in text
+    assert "path: ~/nuclei-templates" in text
+
+
 def test_run_blocks_and_embedded_python_parse() -> None:
     with tempfile.TemporaryDirectory() as td:
         scripts = extract_run_scripts(pathlib.Path(td))
