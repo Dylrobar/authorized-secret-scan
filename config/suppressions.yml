@@ -8,9 +8,4 @@
 # - secret_hash: redacted/hashed secret identifier if a tool provides one
 # - action: suppress or lower
 # - reason: operator-facing explanation
-suppressions:
-  - host: status.exchange.exodus.io
-    path_regex: "^/(\\.env|\\.git/|config|wp-config)"
-    detector: ffuf
-    action: suppress
-    reason: "Confirmed Nuxt/Vercel SPA fallback body; identical to a random nonexistent path."
+suppressions: []
