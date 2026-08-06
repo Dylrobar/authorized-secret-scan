@@ -17,14 +17,14 @@ Only run this against targets you are explicitly authorized to test.
 Linux, Kali, Ubuntu, or WSL:
 
 ```bash
-cd /mnt/c/Users/Demon/OneDrive/Documents/5
+cd /path/to/authorized-secret-scan
 git status --short
 ```
 
 Windows PowerShell:
 
 ```powershell
-cd "C:\Users\Demon\OneDrive\Documents\5"
+cd "C:\path\to\authorized-secret-scan"
 git status --short
 ```
 
@@ -73,7 +73,7 @@ Ubuntu/Kali/WSL:
 ```bash
 sudo apt-get update
 sudo apt-get install -y python3 python3-venv python3-pip ruby git
-cd /mnt/c/Users/Demon/OneDrive/Documents/5
+cd /path/to/authorized-secret-scan
 python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install --upgrade pip pytest pyyaml
@@ -91,14 +91,14 @@ PowerShell using WSL:
 
 ```powershell
 wsl
-cd /mnt/c/Users/Demon/OneDrive/Documents/5
+cd /path/to/authorized-secret-scan
 python3 -m pytest tests/test_secret_scan_workflow.py -q
 ```
 
 Expected test result:
 
 ```text
-22 passed
+32 passed
 ```
 
 ## 4. GitHub Actions Usage
@@ -169,6 +169,8 @@ The workflow normalizes:
 - URLs to their host and seed URL.
 - Exact hosts and simple wildcard patterns from `targets_excluded.txt` out of discovery and httpx inputs.
 - Invalid lines into `scan-output/raw/skipped_targets.json`.
+
+Both the target list and the denylist file can be overridden per run via `workflow_dispatch` inputs: `target_file` (default `targets.txt`) and `target_exclusion_file` (default `targets_excluded.txt`).
 
 ## 5. Watch And Download Runs
 
